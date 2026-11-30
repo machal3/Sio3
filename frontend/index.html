@@ -1,11 +1,21 @@
 <!doctype html>
-<html lang="pl">
+<html lang="pl" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>pw-judge · Wydział MiNI PW</title>
+    <title>PW Judge · Wydział MiNI PW</title>
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("pw_judge_theme");
+          var prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var theme = saved === "light" || saved === "dark" ? saved : (prefersDark ? "dark" : "light");
+          document.documentElement.classList.toggle("dark", theme === "dark");
+        } catch (_) {}
+      })();
+    </script>
   </head>
-  <body class="bg-slate-950 text-slate-100 antialiased selection:bg-sky-500/30">
+  <body class="bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100 antialiased selection:bg-sky-500/25">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

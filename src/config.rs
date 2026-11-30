@@ -14,6 +14,7 @@ pub struct Config {
     pub include_dir: PathBuf,
     pub frontend_dist_dir: PathBuf,
     pub worker_box_id: u32,
+    pub admin_token: Option<String>,
 
     // Twarde limity kompilacji g++/gcc wewnątrz isolate
     pub compile_time_limit_sec: f64,
@@ -23,6 +24,8 @@ pub struct Config {
     pub compile_fsize_kb: u32,
 
     // Stałe bezpieczeństwa dla pojedynczego uruchomienia testu
+    pub run_max_processes: u32,
+    pub run_open_files: u32,
     pub run_extra_time_sec: f64,
     pub run_fsize_kb: u32,
 }
@@ -62,6 +65,11 @@ impl Config {
             .parse::<u32>()
             .context("WORKER_BOX_ID musi być liczbą całkowitą nieujemną (np. 1)")?;
 
+        let admin_token = env::var("ADMIN_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         Ok(Self {
             database_url,
             redis_url,
@@ -72,11 +80,14 @@ impl Config {
             include_dir,
             frontend_dist_dir,
             worker_box_id,
+            admin_token,
             compile_time_limit_sec: 10.0,
             compile_wall_time_limit_sec: 15.0,
             compile_cg_mem_kb: 524_288, // 512 MiB
             compile_max_processes: 16,
             compile_fsize_kb: 65_536, // 64 MiB
+            run_max_processes: 1,
+            run_open_files: 64,
             run_extra_time_sec: 0.2,
             run_fsize_kb: 65_536, // 64 MiB
         })

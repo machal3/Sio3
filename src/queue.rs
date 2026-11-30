@@ -57,6 +57,13 @@ impl RedisQueue {
 
     /// Wrzuca identyfikator zgłoszenia na kolejkę (`LPUSH`).
     pub async fn enqueue(&self, submission_id: i64) -> Result<()> {
+        self.enqueue_many(&[submission_id]).await
+    }
+
+    pub async fn enqueue_many(&self, submission_ids: &[i64]) -> Result<()> {
+        if submission_ids.is_empty() {
+            return Ok(());
+        }
         let fut = async {
             let mut conn = self
                 .client
@@ -66,7 +73,7 @@ impl RedisQueue {
 
             let _: usize = redis::cmd("LPUSH")
                 .arg(&self.queue_key)
-                .arg(submission_id)
+                .arg(submission_ids)
                 .query_async(&mut conn)
                 .await
                 .context("Błąd wykonania komendy `LPUSH` w Redisie")?;

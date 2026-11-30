@@ -1,5 +1,5 @@
 use anyhow::{bail, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Tryb ewaluacji zadania skonfigurowany w tabeli `problems`.
@@ -66,6 +66,7 @@ pub struct TestCaseSpec {
     pub name: String,
     pub input_path: String,
     pub expected_output_path: String,
+    pub points: i32,
 }
 
 /// Wynik etapu kompilacji C++20 lub C17+ASan/UBSan w `isolate`.
@@ -108,11 +109,12 @@ pub fn aggregate_test_outcomes(outcomes: &[TestRunOutcome]) -> TestRunOutcome {
     }
 }
 
-/// Payload przyjmowany przez `POST /submissions`.
+/// Payload przyjmowany przez `POST /api/submit` oraz `POST /api/submissions`.
 #[derive(Debug, Deserialize)]
 pub struct CreateSubmissionRequest {
     pub problem_id: i32,
     pub source_code: String,
+    pub group_id: Option<i32>,
 }
 
 /// Odpowiedź zwracana bezpośrednio po przyjęciu zgłoszenia (`201 Created`).
@@ -120,12 +122,15 @@ pub struct CreateSubmissionRequest {
 pub struct CreateSubmissionResponse {
     pub id: i64,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<i32>,
 }
 
-/// Parametry zapytania `GET /submissions?problem_id=...&limit=...`.
+/// Parametry zapytania `GET /api/submissions?problem_id=...&group_id=...&limit=...`.
 #[derive(Debug, Deserialize)]
 pub struct ListSubmissionsQuery {
     pub problem_id: Option<i32>,
+    pub group_id: Option<i32>,
     pub limit: Option<i64>,
 }
 
@@ -135,36 +140,59 @@ pub struct SubmissionSummaryDto {
     pub id: i64,
     pub problem_id: i32,
     pub problem_title: String,
+    pub group_id: Option<i32>,
+    pub group_slug: Option<String>,
+    pub group_name: Option<String>,
     pub status: String,
     pub execution_time_ms: Option<i32>,
+    pub time_ms: Option<i32>,
     pub memory_kb: Option<i32>,
+    pub score: Option<i32>,
+    pub max_score: Option<i32>,
     pub created_at: DateTime<Utc>,
 }
 
 /// Pojedynczy wiersz raportu testowego zwracany w `GET /submissions/:id`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TestResultDto {
     pub test_case_id: i64,
     pub ordinal: i32,
+    pub test_order: i32,
     pub test_name: String,
     pub status: String,
     pub execution_time_ms: Option<i32>,
+    pub time_ms: Option<i32>,
     pub memory_kb: Option<i32>,
+    pub points: i32,
+    pub max_points: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
 }
 
-/// Publiczny widok zgłoszenia zwracany przez `GET /submissions/:id` (bez `source_code`).
+/// Publiczny widok zgłoszenia zwracany przez `GET /api/submissions/:id`.
 #[derive(Debug, Serialize)]
 pub struct SubmissionDto {
     pub id: i64,
     pub problem_id: i32,
+    pub problem_title: String,
+    pub problem_slug: String,
+    pub problem_eval_mode: String,
+    pub problem_time_limit_ms: i32,
+    pub problem_memory_limit_kb: i32,
+    pub group_id: Option<i32>,
+    pub group_slug: Option<String>,
+    pub group_name: Option<String>,
+    pub source_code: String,
     pub status: String,
     pub execution_time_ms: Option<i32>,
+    pub time_ms: Option<i32>,
     pub memory_kb: Option<i32>,
+    pub score: Option<i32>,
+    pub max_score: Option<i32>,
     pub compiler_output: Option<String>,
     pub created_at: DateTime<Utc>,
     pub test_results: Vec<TestResultDto>,
+    pub submission_results: Vec<TestResultDto>,
 }
 
 /// Skrócona informacja o zadaniu zwracana przez `GET /problems`.
@@ -178,6 +206,7 @@ pub struct ProblemSummaryDto {
     pub time_limit_ms: i32,
     pub memory_limit_kb: i32,
     pub test_count: i64,
+    pub max_points: i32,
 }
 
 /// Publiczna metadana przypadku testowego.
@@ -185,7 +214,9 @@ pub struct ProblemSummaryDto {
 pub struct ProblemTestCaseInfoDto {
     pub id: i64,
     pub ordinal: i32,
+    pub test_order: i32,
     pub name: String,
+    pub points: i32,
     pub is_sample: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_input: Option<String>,
@@ -200,12 +231,102 @@ pub struct ProblemDetailDto {
     pub slug: String,
     pub title: String,
     pub statement: String,
+    pub statement_md: String,
     pub eval_mode: String,
     pub has_custom_checker: bool,
     pub starter_code: String,
     pub time_limit_ms: i32,
     pub memory_limit_kb: i32,
+    pub max_points: i32,
     pub test_cases: Vec<ProblemTestCaseInfoDto>,
+}
+
+/// Karta grupy zwracana przez `GET /api/groups`.
+#[derive(Debug, Serialize)]
+pub struct GroupSummaryDto {
+    pub id: i32,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub is_public: bool,
+    pub problem_count: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Zadanie przypisane do grupy zwracane w `GET /api/groups/:slug`.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct GroupProblemDto {
+    pub id: i32,
+    pub slug: String,
+    pub title: String,
+    pub eval_mode: String,
+    pub has_custom_checker: bool,
+    pub time_limit_ms: i32,
+    pub memory_limit_kb: i32,
+    pub test_count: i64,
+    pub max_points: i32,
+    pub display_order: i32,
+    pub category_id: i32,
+    pub due_date: Option<NaiveDate>,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct GroupTaskCategoryDto {
+    pub id: i32,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateGroupTaskCategoryRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateGroupTaskRequest {
+    pub category_id: i32,
+    pub due_date: Option<NaiveDate>,
+}
+
+/// Szczegóły grupy wraz z uporządkowaną listą zadań (`GET /api/groups/:slug`).
+#[derive(Debug, Serialize)]
+pub struct GroupDetailDto {
+    pub id: i32,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub is_public: bool,
+    pub created_at: DateTime<Utc>,
+    pub problems: Vec<GroupProblemDto>,
+    pub categories: Vec<GroupTaskCategoryDto>,
+}
+
+/// Payload `POST /api/admin/groups`.
+#[derive(Debug, Deserialize)]
+pub struct CreateGroupRequest {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_true")]
+    pub is_public: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Payload `POST /api/admin/groups/:group_id/attach-problem`.
+#[derive(Debug, Deserialize)]
+pub struct AttachProblemRequest {
+    pub problem_id: i32,
+    pub display_order: Option<i32>,
+}
+
+/// Odpowiedź `POST /api/admin/problems/:problem_id/rejudge`.
+#[derive(Debug, Serialize)]
+pub struct RejudgeResponse {
+    pub problem_id: i32,
+    pub rejudged_count: usize,
 }
 
 #[cfg(test)]

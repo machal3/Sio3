@@ -25,7 +25,9 @@ pub async fn recover_interrupted_submissions(db: &PgPool) -> Result<i64> {
         r#"
         WITH reset_rows AS (
             UPDATE submissions
-            SET status = $1
+            SET status = $1,
+                score = NULL,
+                max_score = NULL
             WHERE status = $2
             RETURNING id
         ),
@@ -94,7 +96,9 @@ pub async fn run_worker(
             }
         }
 
-        let conn = redis_conn.as_mut().expect("połączenie zostało zainicjalizowane");
+        let Some(conn) = redis_conn.as_mut() else {
+            continue;
+        };
 
         let next_id = tokio::select! {
             biased;
@@ -140,12 +144,19 @@ async fn drain_pending_from_db(
     while !*shutdown_rx.borrow() {
         match claim_next_pending_from_db(db).await {
             Ok(Some(sub)) => {
+                let submission_id = sub.id;
                 info!(
-                    submission_id = sub.id,
+                    submission_id,
                     "Podjęto oczekujące zgłoszenie bezpośrednio z PostgreSQL (fallback)"
                 );
                 if let Err(err) = judge_claimed_submission(config, db, sub).await {
-                    error!(error = ?err, "Błąd przetwarzania zgłoszenia z fallbacku DB");
+                    error!(submission_id, error = ?err, "Błąd przetwarzania zgłoszenia z fallbacku DB");
+                    let _ = mark_system_error(
+                        db,
+                        submission_id,
+                        &format!("Krytyczny błąd oceny zgłoszenia: {err}"),
+                    )
+                    .await;
                 }
             }
             Ok(None) => break,
@@ -177,7 +188,17 @@ async fn claim_and_judge_by_id(config: &Config, db: &PgPool, submission_id: i64)
         return Ok(());
     };
 
-    judge_claimed_submission(config, db, sub).await
+    if let Err(err) = judge_claimed_submission(config, db, sub).await {
+        let _ = mark_system_error(
+            db,
+            submission_id,
+            &format!("Krytyczny błąd oceny zgłoszenia: {err}"),
+        )
+        .await;
+        return Err(err);
+    }
+
+    Ok(())
 }
 
 async fn claim_next_pending_from_db(db: &PgPool) -> Result<Option<ClaimedSubmission>> {
@@ -236,7 +257,7 @@ async fn judge_claimed_submission(
     let test_cases = sqlx::query_as!(
         TestCaseSpec,
         r#"
-        SELECT id, ordinal, name, input_path, expected_output_path
+        SELECT id, ordinal, name, input_path, expected_output_path, points
         FROM test_cases
         WHERE problem_id = $1
         ORDER BY ordinal ASC
@@ -256,9 +277,11 @@ async fn judge_claimed_submission(
         return Ok(());
     }
 
+    let max_problem_score: i32 = test_cases.iter().map(|tc| tc.points).sum();
+
     // Jeśli zadanie korzysta z własnej sprawdzaczki `testlib.h`, przygotowujemy ją wewnątrz isolate (z cachem)
     let compiled_checker = match problem_row.checker_path.as_deref() {
-        Some(chk_rel) => match sandbox::get_or_compile_checker(config, chk_rel).await {
+        Some(chk_rel) => match sandbox::get_or_compile_checker(config, sub.id, chk_rel).await {
             Ok(bin) => Some(bin),
             Err(err) => {
                 error!(submission_id = sub.id, error = ?err, "Błąd kompilacji sprawdzaczki testlib.h");
@@ -280,12 +303,14 @@ async fn judge_claimed_submission(
         eval_mode = %problem_row.eval_mode,
         custom_checker = compiled_checker.is_some(),
         tests = test_cases.len(),
+        max_score = max_problem_score,
         box_id = config.worker_box_id,
         "Rozpoczynam sprawdzanie zgłoszenia"
     );
 
     let (compiled_binary, compiler_output) = match sandbox::compile_submission(
         config,
+        sub.id,
         eval_mode,
         problem_row.harness_path.as_deref(),
         &sub.source_code,
@@ -303,12 +328,15 @@ async fn judge_claimed_submission(
                 SET status = $2,
                     execution_time_ms = NULL,
                     memory_kb = NULL,
+                    score = 0,
+                    max_score = $4,
                     compiler_output = $3
                 WHERE id = $1
                 "#,
                 sub.id,
                 SubmissionStatus::CompilationError.as_str(),
                 compiler_output,
+                max_problem_score,
             )
             .execute(db)
             .await?;
@@ -334,10 +362,12 @@ async fn judge_claimed_submission(
     };
 
     let mut outcomes: Vec<TestRunOutcome> = Vec::with_capacity(test_cases.len());
+    let mut earned_score: i32 = 0;
 
     for tc in &test_cases {
         match sandbox::run_single_test(
             config,
+            sub.id,
             eval_mode,
             &compiled_binary,
             compiled_checker.as_deref(),
@@ -347,6 +377,13 @@ async fn judge_claimed_submission(
         .await
         {
             Ok(outcome) => {
+                let test_points = if outcome.status == SubmissionStatus::Ok {
+                    tc.points
+                } else {
+                    0
+                };
+                earned_score += test_points;
+
                 sqlx::query!(
                     r#"
                     INSERT INTO submission_test_results (
@@ -357,13 +394,17 @@ async fn judge_claimed_submission(
                         status,
                         execution_time_ms,
                         memory_kb,
+                        points,
+                        max_points,
                         diagnostic
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                     ON CONFLICT (submission_id, test_case_id) DO UPDATE
                     SET status = EXCLUDED.status,
                         execution_time_ms = EXCLUDED.execution_time_ms,
                         memory_kb = EXCLUDED.memory_kb,
+                        points = EXCLUDED.points,
+                        max_points = EXCLUDED.max_points,
                         diagnostic = EXCLUDED.diagnostic
                     "#,
                     sub.id,
@@ -373,6 +414,8 @@ async fn judge_claimed_submission(
                     outcome.status.as_str(),
                     outcome.execution_time_ms,
                     outcome.memory_kb,
+                    test_points,
+                    tc.points,
                     outcome.diagnostic,
                 )
                 .execute(db)
@@ -383,6 +426,8 @@ async fn judge_claimed_submission(
                     test_ordinal = tc.ordinal,
                     test_name = %tc.name,
                     verdict = outcome.status.as_str(),
+                    points = test_points,
+                    max_points = tc.points,
                     time_ms = outcome.execution_time_ms,
                     memory_kb = outcome.memory_kb,
                     diagnostic = ?outcome.diagnostic,
@@ -409,17 +454,22 @@ async fn judge_claimed_submission(
                         status,
                         execution_time_ms,
                         memory_kb,
+                        points,
+                        max_points,
                         diagnostic
                     )
-                    VALUES ($1, $2, $3, $4, $5, NULL, NULL, NULL)
+                    VALUES ($1, $2, $3, $4, $5, NULL, NULL, 0, $6, NULL)
                     ON CONFLICT (submission_id, test_case_id) DO UPDATE
-                    SET status = EXCLUDED.status
+                    SET status = EXCLUDED.status,
+                        points = 0,
+                        max_points = EXCLUDED.max_points
                     "#,
                     sub.id,
                     tc.id,
                     tc.ordinal,
                     tc.name,
                     SubmissionStatus::SystemError.as_str(),
+                    tc.points,
                 )
                 .execute(db)
                 .await?;
@@ -443,13 +493,17 @@ async fn judge_claimed_submission(
         SET status = $2,
             execution_time_ms = $3,
             memory_kb = $4,
-            compiler_output = $5
+            score = $5,
+            max_score = $6,
+            compiler_output = $7
         WHERE id = $1
         "#,
         sub.id,
         summary.status.as_str(),
         summary.execution_time_ms,
         summary.memory_kb,
+        earned_score,
+        max_problem_score,
         compiler_output,
     )
     .execute(db)
@@ -458,6 +512,8 @@ async fn judge_claimed_submission(
     info!(
         submission_id = sub.id,
         verdict = summary.status.as_str(),
+        score = earned_score,
+        max_score = max_problem_score,
         max_time_ms = summary.execution_time_ms,
         max_memory_kb = summary.memory_kb,
         "Zakończono sprawdzanie wszystkich testów zgłoszenia"
@@ -467,6 +523,7 @@ async fn judge_claimed_submission(
 }
 
 async fn mark_system_error(db: &PgPool, submission_id: i64, note: &str) -> Result<()> {
+    let safe_note = sandbox::sanitize_for_pg_text(note);
     sqlx::query!(
         r#"
         UPDATE submissions
@@ -476,7 +533,7 @@ async fn mark_system_error(db: &PgPool, submission_id: i64, note: &str) -> Resul
         "#,
         submission_id,
         SubmissionStatus::SystemError.as_str(),
-        note,
+        safe_note,
     )
     .execute(db)
     .await?;

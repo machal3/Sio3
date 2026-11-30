@@ -90,7 +90,7 @@ struct IsolateSession {
 }
 
 impl IsolateSession {
-    async fn init(isolate_bin: &Path, box_id: u32) -> Result<Self> {
+    async fn init(isolate_bin: &Path, box_id: u32, submission_id: i64) -> Result<Self> {
         let box_arg = format!("--box-id={box_id}");
 
         let _ = Command::new(isolate_bin)
@@ -115,17 +115,20 @@ impl IsolateSession {
             bail!("`isolate --init` zakończyło się błędem: {}", stderr.trim());
         }
 
-        let root_str = String::from_utf8(init_out.stdout)
-            .context("Niepoprawny UTF-8 w ścieżce zwróconej przez `isolate --init`")?;
+        let root_str = String::from_utf8_lossy(&init_out.stdout);
         let box_dir = PathBuf::from(root_str.trim()).join("box");
 
-        let seq = META_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let meta_path = std::env::temp_dir().join(format!(
-            "pw_judge_meta_box{}_{}_{}.txt",
-            box_id,
-            std::process::id(),
-            seq
-        ));
+        let meta_path = match create_submission_meta_file(submission_id) {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = Command::new(isolate_bin)
+                    .args(["--cg", &box_arg, "--cleanup"])
+                    .kill_on_drop(true)
+                    .output()
+                    .await;
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             isolate_bin: isolate_bin.to_path_buf(),
@@ -140,7 +143,6 @@ impl IsolateSession {
         if self.cleaned {
             return;
         }
-        self.cleaned = true;
 
         let _ = fs::remove_file(&self.meta_path).await;
 
@@ -153,13 +155,15 @@ impl IsolateSession {
         {
             warn!(box_id = self.box_id, error = %err, "Błąd podczas asynchronicznego `isolate --cleanup`");
         }
+
+        self.cleaned = true;
     }
 }
 
 impl Drop for IsolateSession {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.meta_path);
         if !self.cleaned {
+            let _ = std::fs::remove_file(&self.meta_path);
             let box_arg = format!("--box-id={}", self.box_id);
             let _ = std::process::Command::new(&self.isolate_bin)
                 .args(["--cg", &box_arg, "--cleanup"])
@@ -169,17 +173,87 @@ impl Drop for IsolateSession {
     }
 }
 
+/// Tworzy unikalny plik `--meta` powiązany z `submission_id` (`/tmp/pw_judge_meta_{submission_id}.txt`)
+/// w sposób odporny na ataki symlinkowe (`O_CREAT | O_EXCL | O_NOFOLLOW`, prawa `0600`).
+fn create_submission_meta_file(submission_id: i64) -> Result<PathBuf> {
+    let temp_dir = std::env::temp_dir();
+    let primary = temp_dir.join(format!("pw_judge_meta_{submission_id}.txt"));
+    let _ = std::fs::remove_file(&primary);
+
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&primary)
+    {
+        Ok(_) => return Ok(primary),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::AlreadyExists
+                || err.kind() == std::io::ErrorKind::PermissionDenied => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "Nie udało się utworzyć pliku meta piaskownicy: {}",
+                    primary.display()
+                )
+            });
+        }
+    }
+
+    let seq = META_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let fallback = temp_dir.join(format!(
+        "pw_judge_meta_{}_{}_{}.txt",
+        submission_id,
+        std::process::id(),
+        seq
+    ));
+    let _ = std::fs::remove_file(&fallback);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&fallback)
+        .with_context(|| {
+            format!(
+                "Nie udało się utworzyć zapasowego pliku meta piaskownicy: {}",
+                fallback.display()
+            )
+        })?;
+
+    Ok(fallback)
+}
+
+async fn read_meta_file(path: &Path) -> Result<IsolateMeta> {
+    let raw_bytes = fs::read(path)
+        .await
+        .with_context(|| format!("Brak pliku `--meta`: {}", path.display()))?;
+    let raw_text = String::from_utf8_lossy(&raw_bytes);
+    Ok(IsolateMeta::parse(&raw_text))
+}
+
+/// Usuwa bajty zerowe (`\0`), których kolumny `TEXT` w PostgreSQL nie akceptują (SQLSTATE `22021`).
+pub(crate) fn sanitize_for_pg_text(s: &str) -> String {
+    if s.contains('\0') {
+        s.replace('\0', "\u{FFFD}")
+    } else {
+        s.to_string()
+    }
+}
+
 /// Kompiluje przesłane zgłoszenie wewnątrz `isolate`:
 /// - `EvalMode::CppIo`: `g++ -O2 -std=c++20 main.cpp -o main`
 /// - `EvalMode::CUnit`: `gcc -O1 -g -std=c17 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer solution.c harness.c -o main`
 pub async fn compile_submission(
     config: &Config,
+    submission_id: i64,
     eval_mode: EvalMode,
     harness_rel_path: Option<&str>,
     source_code: &str,
 ) -> Result<CompilationOutcome> {
     let mut compile_session =
-        IsolateSession::init(&config.isolate_bin, config.worker_box_id).await?;
+        IsolateSession::init(&config.isolate_bin, config.worker_box_id, submission_id).await?;
 
     let mut compiler_cmd: Vec<String> = Vec::new();
 
@@ -228,6 +302,7 @@ pub async fn compile_submission(
                 "-Wall".to_string(),
                 "-Wextra".to_string(),
                 "-fsanitize=address,undefined".to_string(),
+                "-fno-sanitize-recover=all".to_string(),
                 "-fno-omit-frame-pointer".to_string(),
                 "solution.c".to_string(),
                 "harness.c".to_string(),
@@ -241,8 +316,8 @@ pub async fn compile_submission(
         "--cg".to_string(),
         format!("--box-id={}", config.worker_box_id),
         format!("--processes={}", config.compile_max_processes),
-        format!("--time={:.2}", config.compile_time_limit_sec),
-        format!("--wall-time={:.2}", config.compile_wall_time_limit_sec),
+        format!("--time={:.1}", config.compile_time_limit_sec),
+        format!("--wall-time={:.1}", config.compile_wall_time_limit_sec),
         format!("--cg-mem={}", config.compile_cg_mem_kb),
         format!("--fsize={}", config.compile_fsize_kb),
         "--env=PATH=/usr/bin:/bin".to_string(),
@@ -255,7 +330,7 @@ pub async fn compile_submission(
     compile_args.extend(compiler_cmd);
 
     let host_compile_timeout = Duration::from_secs_f64(config.compile_wall_time_limit_sec + 5.0);
-    timeout(
+    match timeout(
         host_compile_timeout,
         Command::new(&config.isolate_bin)
             .args(&compile_args)
@@ -263,13 +338,24 @@ pub async fn compile_submission(
             .output(),
     )
     .await
-    .context("Host timeout podczas wywołania `isolate` dla kompilacji")?
-    .context("Błąd wywołania procesu `isolate` podczas kompilacji")?;
+    {
+        Ok(res) => {
+            res.context("Błąd wywołania procesu `isolate` podczas kompilacji")?;
+        }
+        Err(_) => {
+            compile_session.cleanup().await;
+            return Ok(CompilationOutcome::CompilationError {
+                compiler_output: format!(
+                    "[Sandbox] Przekroczono maksymalny czas kompilacji (limit CPU: {:.1} s, limit rzeczywisty: {:.1} s).",
+                    config.compile_time_limit_sec, config.compile_wall_time_limit_sec
+                ),
+            });
+        }
+    }
 
-    let compile_meta_raw = fs::read_to_string(&compile_session.meta_path)
+    let compile_meta = read_meta_file(&compile_session.meta_path)
         .await
         .context("Brak pliku `--meta` po zakończeniu kompilacji")?;
-    let compile_meta = IsolateMeta::parse(&compile_meta_raw);
     debug!(?compile_meta, "Zakończono kompilację zgłoszenia w isolate");
 
     if compile_meta.status.as_deref() == Some("XX") {
@@ -285,20 +371,23 @@ pub async fn compile_submission(
         MAX_COMPILER_OUTPUT_BYTES,
     )
     .await?;
+    let compiler_stdout = read_truncated_utf8_safe(
+        &compile_session.box_dir.join("compile.out"),
+        MAX_COMPILER_OUTPUT_BYTES,
+    )
+    .await?;
 
     let compilation_succeeded = compile_meta.status.is_none()
         && compile_meta.exitcode == Some(0)
         && !compile_meta.cg_oom_killed;
 
     if !compilation_succeeded {
-        let msg = if compiler_stderr.trim().is_empty() {
-            format!(
-                "Kompilacja przerwana przez sandbox (status={:?}, oom={}, time={:?}s).",
-                compile_meta.status, compile_meta.cg_oom_killed, compile_meta.time_sec
-            )
-        } else {
-            compiler_stderr
-        };
+        let msg = format_compilation_error_message(
+            config,
+            &compile_meta,
+            &compiler_stderr,
+            &compiler_stdout,
+        );
         compile_session.cleanup().await;
         return Ok(CompilationOutcome::CompilationError {
             compiler_output: msg,
@@ -340,8 +429,65 @@ pub async fn compile_submission(
     })
 }
 
+fn format_compilation_error_message(
+    config: &Config,
+    meta: &IsolateMeta,
+    compiler_stderr: &str,
+    compiler_stdout: &str,
+) -> String {
+    let hit_compile_mem = meta
+        .cg_mem_kb
+        .map(|mem| mem as u32 >= config.compile_cg_mem_kb)
+        .unwrap_or(false);
+
+    let sandbox_banner = if meta.status.as_deref() == Some("TO") {
+        Some(format!(
+            "[Sandbox] Przekroczono limit czasu kompilacji (limit CPU: {:.1} s, limit rzeczywisty: {:.1} s).",
+            config.compile_time_limit_sec, config.compile_wall_time_limit_sec
+        ))
+    } else if meta.cg_oom_killed || hit_compile_mem {
+        Some(format!(
+            "[Sandbox] Przekroczono limit pamięci kompilacji ({} MiB — kompilator zatrzymany przez OOM).",
+            config.compile_cg_mem_kb / 1024
+        ))
+    } else if meta.exitsig == Some(libc::SIGXFSZ) {
+        Some(format!(
+            "[Sandbox] Przekroczono limit rozmiaru plików podczas kompilacji ({} MiB / SIGXFSZ).",
+            config.compile_fsize_kb / 1024
+        ))
+    } else if let Some(sig) = meta.exitsig {
+        Some(format!(
+            "[Sandbox] Proces kompilatora został przerwany sygnałem {sig}."
+        ))
+    } else {
+        None
+    };
+
+    let diag = if !compiler_stderr.trim().is_empty() {
+        compiler_stderr.trim()
+    } else {
+        compiler_stdout.trim()
+    };
+
+    let combined = match (sandbox_banner, diag.is_empty()) {
+        (Some(banner), false) => format!("{banner}\n\n{diag}"),
+        (Some(banner), true) => banner,
+        (None, false) => diag.to_string(),
+        (None, true) => format!(
+            "[Sandbox] Kompilacja zakończona błędem (status={:?}, exitcode={:?}).",
+            meta.status, meta.exitcode
+        ),
+    };
+
+    sanitize_for_pg_text(&truncate_chars(&combined, MAX_COMPILER_OUTPUT_BYTES))
+}
+
 /// Kompiluje sprawdzaczkę `testlib.h` wewnątrz `isolate` (z cachem w pamięci dla niezmienionego źródła).
-pub async fn get_or_compile_checker(config: &Config, checker_rel_path: &str) -> Result<Vec<u8>> {
+pub async fn get_or_compile_checker(
+    config: &Config,
+    submission_id: i64,
+    checker_rel_path: &str,
+) -> Result<Vec<u8>> {
     let checker_host_path = resolve_safe_problem_path(&config.problems_dir, checker_rel_path)?;
     let checker_src = fs::read(&checker_host_path).await.with_context(|| {
         format!(
@@ -369,7 +515,8 @@ pub async fn get_or_compile_checker(config: &Config, checker_rel_path: &str) -> 
 
     info!(checker = checker_rel_path, "Kompiluję sprawdzaczkę testlib.h wewnątrz isolate...");
 
-    let mut session = IsolateSession::init(&config.isolate_bin, config.worker_box_id).await?;
+    let mut session =
+        IsolateSession::init(&config.isolate_bin, config.worker_box_id, submission_id).await?;
     fs::write(session.box_dir.join("testlib.h"), &testlib_bytes).await?;
     fs::write(session.box_dir.join("checker.cpp"), &checker_src).await?;
 
@@ -377,8 +524,8 @@ pub async fn get_or_compile_checker(config: &Config, checker_rel_path: &str) -> 
         "--cg".to_string(),
         format!("--box-id={}", config.worker_box_id),
         format!("--processes={}", config.compile_max_processes),
-        format!("--time={:.2}", config.compile_time_limit_sec),
-        format!("--wall-time={:.2}", config.compile_wall_time_limit_sec),
+        format!("--time={:.1}", config.compile_time_limit_sec),
+        format!("--wall-time={:.1}", config.compile_wall_time_limit_sec),
         format!("--cg-mem={}", config.compile_cg_mem_kb),
         format!("--fsize={}", config.compile_fsize_kb),
         "--env=PATH=/usr/bin:/bin".to_string(),
@@ -406,8 +553,7 @@ pub async fn get_or_compile_checker(config: &Config, checker_rel_path: &str) -> 
     .context("Host timeout podczas kompilacji sprawdzaczki testlib.h")?
     .context("Błąd wywołania isolate podczas kompilacji sprawdzaczki")?;
 
-    let meta_raw = fs::read_to_string(&session.meta_path).await?;
-    let meta = IsolateMeta::parse(&meta_raw);
+    let meta = read_meta_file(&session.meta_path).await?;
     let err_txt =
         read_truncated_utf8_safe(&session.box_dir.join("checker_compile.err"), 8192).await?;
 
@@ -446,6 +592,7 @@ pub async fn get_or_compile_checker(config: &Config, checker_rel_path: &str) -> 
 /// a w razie obecności `compiled_checker` weryfikuje odpowiedź w osobnej sesji `isolate`.
 pub async fn run_single_test(
     config: &Config,
+    submission_id: i64,
     eval_mode: EvalMode,
     compiled_binary: &[u8],
     compiled_checker: Option<&[u8]>,
@@ -463,15 +610,13 @@ pub async fn run_single_test(
             input_host_path.display()
         )
     })?;
-    let expected_output = fs::read_to_string(&expected_host_path)
-        .await
-        .with_context(|| {
-            format!(
-                "Brak pliku wzorcowego dla testu '{}': {}",
-                test_case.name,
-                expected_host_path.display()
-            )
-        })?;
+    let expected_bytes = fs::read(&expected_host_path).await.with_context(|| {
+        format!(
+            "Brak pliku wzorcowego dla testu '{}': {}",
+            test_case.name,
+            expected_host_path.display()
+        )
+    })?;
 
     let time_limit_sec = (limits.time_limit_ms as f64) / 1000.0;
     let wall_time_limit_sec = (time_limit_sec * 2.5).max(3.0);
@@ -480,7 +625,8 @@ pub async fn run_single_test(
     // =========================================================================
     // KROK A: Uruchomienie kodu studenta (BEZ pliku odpowiedzi wzorcowej i BEZ sprawdzaczki w /box!)
     // =========================================================================
-    let mut run_session = IsolateSession::init(&config.isolate_bin, config.worker_box_id).await?;
+    let mut run_session =
+        IsolateSession::init(&config.isolate_bin, config.worker_box_id, submission_id).await?;
 
     let bin_path = run_session.box_dir.join("main");
     fs::write(&bin_path, compiled_binary)
@@ -497,7 +643,8 @@ pub async fn run_single_test(
     let mut run_args = vec![
         "--cg".to_string(),
         format!("--box-id={}", config.worker_box_id),
-        "--processes=1".to_string(),
+        format!("--processes={}", config.run_max_processes),
+        format!("--open-files={}", config.run_open_files),
         format!("--time={time_limit_sec:.3}"),
         format!("--extra-time={:.2}", config.run_extra_time_sec),
         format!("--wall-time={wall_time_limit_sec:.2}"),
@@ -511,9 +658,9 @@ pub async fn run_single_test(
 
     // Dlaczego przy C + ASan/UBSan ustawiamy `ASAN_OPTIONS=detect_leaks=0`?
     // GCC domyślnie uruchamia na końcu programu LeakSanitizer, który wywołuje `fork()` + `ptrace()`.
-    // Wewnątrz `isolate --processes=1` (`pids.max = 1` w cgroups v2) `fork()` kończy się błędem EAGAIN,
+    // Wewnątrz `isolate --processes=1` (`RLIMIT_NPROC = 1`) `fork()` kończy się błędem EAGAIN,
     // co powodowałoby fałszywe RE na każdym poprawnym programie C. Wyłączenie LSan zachowuje pełną
-    // detekcję błędów pamięci ASan (buffer overflow, use-after-free, double-free) przy `pids.max = 1`.
+    // detekcję błędów pamięci ASan (buffer overflow, use-after-free, double-free) przy `--processes=1`.
     if eval_mode == EvalMode::CUnit {
         run_args.push(
             "--env=ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=0:exitcode=101:color=never"
@@ -542,11 +689,11 @@ pub async fn run_single_test(
     .context("Host timeout podczas wykonywania programu w `isolate`")?
     .context("Błąd wywołania procesu `isolate` podczas uruchamiania programu")?;
 
-    let run_meta_raw = fs::read_to_string(&run_session.meta_path)
+    let run_meta = read_meta_file(&run_session.meta_path)
         .await
         .context("Brak pliku `--meta` po wykonaniu programu")?;
-    let run_meta = IsolateMeta::parse(&run_meta_raw);
     debug!(
+        submission_id,
         test_ordinal = test_case.ordinal,
         status = ?run_meta.status,
         exitcode = ?run_meta.exitcode,
@@ -570,13 +717,8 @@ pub async fn run_single_test(
     let time_ms = run_meta.time_ms();
     let memory_kb = run_meta.cg_mem_kb;
 
-    // 1. Sprawdzenie MLE / TLE / RE z pliku `--meta`
-    let hit_mem_ceiling = run_meta
-        .cg_mem_kb
-        .map(|mem| mem as u32 >= cg_mem_limit_kb)
-        .unwrap_or(false);
-
-    if run_meta.cg_oom_killed || (hit_mem_ceiling && run_meta.status.is_some()) {
+    // 1. Sprawdzenie OOM / SIGXFSZ / TLE / MLE / RE z pliku `--meta`
+    if run_meta.cg_oom_killed {
         run_session.cleanup().await;
         return Ok(TestRunOutcome {
             status: SubmissionStatus::MemoryLimitExceeded,
@@ -586,10 +728,38 @@ pub async fn run_single_test(
         });
     }
 
+    if run_meta.exitsig == Some(libc::SIGXFSZ) {
+        run_session.cleanup().await;
+        return Ok(TestRunOutcome {
+            status: SubmissionStatus::RuntimeError,
+            execution_time_ms: time_ms,
+            memory_kb,
+            diagnostic: Some(format!(
+                "Przekroczono limit rozmiaru pliku wyjściowego ({} MiB / SIGXFSZ)",
+                config.run_fsize_kb / 1024
+            )),
+        });
+    }
+
     if run_meta.status.as_deref() == Some("TO") {
         run_session.cleanup().await;
         return Ok(TestRunOutcome {
             status: SubmissionStatus::TimeLimitExceeded,
+            execution_time_ms: time_ms,
+            memory_kb,
+            diagnostic: None,
+        });
+    }
+
+    let hit_mem_ceiling = run_meta
+        .cg_mem_kb
+        .map(|mem| mem as u32 >= cg_mem_limit_kb)
+        .unwrap_or(false);
+
+    if hit_mem_ceiling && matches!(run_meta.status.as_deref(), Some("RE") | Some("SG")) {
+        run_session.cleanup().await;
+        return Ok(TestRunOutcome {
+            status: SubmissionStatus::MemoryLimitExceeded,
             execution_time_ms: time_ms,
             memory_kb,
             diagnostic: None,
@@ -621,6 +791,7 @@ pub async fn run_single_test(
     .await?;
 
     run_session.cleanup().await;
+    drop(run_session);
 
     let actual_bytes = match user_out_read {
         BoundedFileRead::Complete(bytes) => bytes,
@@ -640,10 +811,11 @@ pub async fn run_single_test(
     if let Some(checker_elf) = compiled_checker {
         let status = run_testlib_checker_in_isolate(
             config,
+            submission_id,
             checker_elf,
             &input_bytes,
             &actual_bytes,
-            expected_output.as_bytes(),
+            &expected_bytes,
         )
         .await?;
 
@@ -655,16 +827,18 @@ pub async fn run_single_test(
         });
     }
 
-    let Ok(actual_output) = std::str::from_utf8(&actual_bytes) else {
-        return Ok(TestRunOutcome {
-            status: SubmissionStatus::WrongAnswer,
-            execution_time_ms: time_ms,
-            memory_kb,
-            diagnostic: None,
-        });
-    };
+    // Bezpieczna obsługa wyjścia spoza UTF-8 bez ryzyka paniki:
+    // jeśli wyjście studenta zawiera niepoprawne sekwencje UTF-8 (np. `0xff`) lub bajty NUL,
+    // konwertujemy je bezstratnie dla bezpieczeństwa logów/diagnostyki (`from_utf8_lossy`),
+    // a samo porównanie tekstu wzorcowego zwraca `WA`.
+    let actual_is_valid_utf8 = std::str::from_utf8(&actual_bytes).is_ok();
+    let actual_output = String::from_utf8_lossy(&actual_bytes);
+    let expected_output = String::from_utf8_lossy(&expected_bytes);
 
-    if outputs_match(actual_output, &expected_output) {
+    if actual_is_valid_utf8
+        && !actual_bytes.contains(&0)
+        && outputs_match(&actual_output, &expected_output)
+    {
         Ok(TestRunOutcome {
             status: SubmissionStatus::Ok,
             execution_time_ms: time_ms,
@@ -695,12 +869,14 @@ pub async fn run_single_test(
 /// - pozostałe kody (`1` = `_wa`, `2` = `_pe`, itd.) -> `WA`
 async fn run_testlib_checker_in_isolate(
     config: &Config,
+    submission_id: i64,
     checker_elf: &[u8],
     input_bytes: &[u8],
     user_out_bytes: &[u8],
     answer_bytes: &[u8],
 ) -> Result<SubmissionStatus> {
-    let mut chk_session = IsolateSession::init(&config.isolate_bin, config.worker_box_id).await?;
+    let mut chk_session =
+        IsolateSession::init(&config.isolate_bin, config.worker_box_id, submission_id).await?;
 
     let chk_path = chk_session.box_dir.join("checker");
     fs::write(&chk_path, checker_elf).await?;
@@ -713,7 +889,8 @@ async fn run_testlib_checker_in_isolate(
     let args = vec![
         "--cg".to_string(),
         format!("--box-id={}", config.worker_box_id),
-        "--processes=1".to_string(),
+        format!("--processes={}", config.run_max_processes),
+        format!("--open-files={}", config.run_open_files),
         "--time=5.0".to_string(),
         "--wall-time=10.0".to_string(),
         "--cg-mem=262144".to_string(),
@@ -740,8 +917,7 @@ async fn run_testlib_checker_in_isolate(
     .context("Host timeout podczas działania sprawdzaczki testlib.h")?
     .context("Błąd wywołania isolate dla sprawdzaczki testlib.h")?;
 
-    let meta_raw = fs::read_to_string(&chk_session.meta_path).await?;
-    let meta = IsolateMeta::parse(&meta_raw);
+    let meta = read_meta_file(&chk_session.meta_path).await?;
     chk_session.cleanup().await;
 
     if meta.status.as_deref() == Some("XX")
@@ -774,7 +950,7 @@ pub fn extract_sanitizer_diagnostic(stderr: &str) -> Option<String> {
                 .next()
                 .unwrap_or("AddressSanitizer error")
                 .trim();
-            return Some(truncate_chars(summary, 120));
+            return Some(sanitize_for_pg_text(&truncate_chars(summary, 120)));
         }
         if let Some(idx) = trimmed.find("runtime error:") {
             let prefix = trimmed[..idx].trim().trim_end_matches(':');
@@ -784,7 +960,7 @@ pub fn extract_sanitizer_diagnostic(stderr: &str) -> Option<String> {
             } else {
                 format!("UBSan: {reason}")
             };
-            return Some(truncate_chars(&combined, 120));
+            return Some(sanitize_for_pg_text(&truncate_chars(&combined, 120)));
         }
     }
     None
@@ -881,9 +1057,11 @@ fn read_sandbox_regular_file_sync(path: &Path, max_bytes: usize) -> Result<Bound
 
 async fn read_truncated_utf8_safe(path: &Path, max_bytes: usize) -> Result<String> {
     match read_sandbox_regular_file_bounded(path, max_bytes).await? {
-        BoundedFileRead::Complete(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        BoundedFileRead::Complete(bytes) => {
+            Ok(sanitize_for_pg_text(&String::from_utf8_lossy(&bytes)))
+        }
         BoundedFileRead::ExceededLimit(bytes) => {
-            let mut s = String::from_utf8_lossy(&bytes).into_owned();
+            let mut s = sanitize_for_pg_text(&String::from_utf8_lossy(&bytes));
             s.push_str("\n... [ucięto dalszą część komunikatu]");
             Ok(s)
         }
@@ -989,5 +1167,78 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handles_non_utf8_and_nul_bytes_without_panic() {
+        let dir = std::env::temp_dir().join(format!(
+            "pw_judge_utf8_lossy_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bad = dir.join("evil.err");
+        std::fs::write(&bad, b"blad: \xff\xfe\x00 koniec\n").unwrap();
+
+        let safe = read_truncated_utf8_safe(&bad, 1024).await.unwrap();
+        assert!(safe.starts_with("blad: "));
+        assert!(safe.ends_with(" koniec\n"));
+        assert!(!safe.contains('\0'));
+        assert!(safe.contains('\u{FFFD}'));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creates_unique_submission_meta_file_with_0600_mode() {
+        let sub_id = 987_654_321_i64;
+        let path = create_submission_meta_file(sub_id).unwrap();
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("pw_judge_meta_987654321.txt")
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn formats_compiler_timeout_and_oom_preserving_partial_stderr() {
+        let cfg = Config {
+            database_url: String::new(),
+            redis_url: String::new(),
+            redis_queue_key: String::new(),
+            listen_addr: String::new(),
+            isolate_bin: PathBuf::from("/usr/local/bin/isolate"),
+            problems_dir: PathBuf::from("./problems"),
+            include_dir: PathBuf::from("./include"),
+            frontend_dist_dir: PathBuf::from("./frontend/dist"),
+            worker_box_id: 1,
+            admin_token: None,
+            compile_time_limit_sec: 10.0,
+            compile_wall_time_limit_sec: 15.0,
+            compile_cg_mem_kb: 524_288,
+            compile_max_processes: 16,
+            compile_fsize_kb: 65_536,
+            run_max_processes: 1,
+            run_open_files: 64,
+            run_extra_time_sec: 0.2,
+            run_fsize_kb: 65_536,
+        };
+
+        let to_meta = IsolateMeta::parse("status:TO\ntime:10.05\ntime-wall:10.06\n");
+        let msg_to = format_compilation_error_message(
+            &cfg,
+            &to_meta,
+            "main.cpp:2:5: warning: unused variable 'x'",
+            "",
+        );
+        assert!(msg_to.contains("Przekroczono limit czasu kompilacji"));
+        assert!(msg_to.contains("warning: unused variable 'x'"));
+
+        let oom_meta = IsolateMeta::parse("status:RE\nexitcode:1\ncg-oom-killed:1\ncg-mem:524288\n");
+        let msg_oom = format_compilation_error_message(&cfg, &oom_meta, "", "");
+        assert!(msg_oom.contains("Przekroczono limit pamięci kompilacji (512 MiB"));
     }
 }

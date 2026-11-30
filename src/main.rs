@@ -1,3 +1,4 @@
+mod admin;
 mod api;
 mod config;
 mod db;
@@ -55,6 +56,7 @@ async fn main() -> Result<()> {
         queue,
         problems_dir: config.problems_dir.clone(),
         frontend_dist_dir: config.frontend_dist_dir.clone(),
+        admin_token: config.admin_token.clone(),
     });
 
     let listener = TcpListener::bind(&config.listen_addr)
@@ -64,7 +66,7 @@ async fn main() -> Result<()> {
     info!(
         addr = %config.listen_addr,
         static_dir = %config.frontend_dist_dir.display(),
-        "Serwer HTTP pw-judge (Etap 4 v0.4) wystartował"
+        "Serwer HTTP pw-judge wystartował"
     );
 
     axum::serve(listener, app)
