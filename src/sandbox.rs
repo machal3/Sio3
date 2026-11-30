@@ -1,26 +1,45 @@
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Read;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tokio::fs;
 use tokio::process::Command;
+use tokio::sync::Mutex;
 use tokio::time::timeout;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::models::{
-    CompilationOutcome, ProblemLimits, SubmissionStatus, TestCaseSpec, TestRunOutcome,
+    CompilationOutcome, EvalMode, ProblemLimits, SubmissionStatus, TestCaseSpec, TestRunOutcome,
 };
 
 /// Maksymalny rozmiar komunikatów kompilatora zapisywanych w bazie (16 KiB).
 const MAX_COMPILER_OUTPUT_BYTES: usize = 16 * 1024;
 /// Maksymalny rozmiar pliku wyjścia odczytywanego do porównania na hoście (16 MiB).
 const MAX_USER_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Maksymalny rozmiar `stderr` procesu odczytywanego w poszukiwaniu raportu ASan/UBSan (8 KiB).
+const MAX_SANITIZER_STDERR_BYTES: usize = 8 * 1024;
 
 static META_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Cache skompilowanych sprawdzaczek `testlib.h`: `ścieżka -> (źródło_cpp, skompilowany_ELF)`.
+/// Kompilacja `testlib.h` trwa ok. 2-6 s, a samo wykonanie binarki sprawdzaczki ~2 ms.
+/// Jeśli prowadzący zmieni plik `checker.cpp` na dysku, jego zawartość różni się od wpisu w cache
+/// i sprawdzaczka zostanie automatycznie przekompilowana wewnątrz `isolate`.
+static CHECKER_BINARY_CACHE: LazyLock<Mutex<HashMap<String, (Vec<u8>, Vec<u8>)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedFileRead {
+    Complete(Vec<u8>),
+    ExceededLimit(Vec<u8>),
+    MissingOrIrregular,
+}
 
 /// Sparsowana zawartość pliku `--meta` generowanego przez `isolate`.
 #[derive(Debug, Default, Clone)]
@@ -150,17 +169,75 @@ impl Drop for IsolateSession {
     }
 }
 
-/// Kompiluje przesłany kod C++20 JEDEN RAZ dla całego zgłoszenia wewnątrz `isolate`.
-pub async fn compile_cpp(config: &Config, source_code: &str) -> Result<CompilationOutcome> {
+/// Kompiluje przesłane zgłoszenie wewnątrz `isolate`:
+/// - `EvalMode::CppIo`: `g++ -O2 -std=c++20 main.cpp -o main`
+/// - `EvalMode::CUnit`: `gcc -O1 -g -std=c17 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer solution.c harness.c -o main`
+pub async fn compile_submission(
+    config: &Config,
+    eval_mode: EvalMode,
+    harness_rel_path: Option<&str>,
+    source_code: &str,
+) -> Result<CompilationOutcome> {
     let mut compile_session =
         IsolateSession::init(&config.isolate_bin, config.worker_box_id).await?;
 
-    let src_path = compile_session.box_dir.join("main.cpp");
-    fs::write(&src_path, source_code.as_bytes())
-        .await
-        .context("Nie udało się zapisać main.cpp w piaskownicy")?;
+    let mut compiler_cmd: Vec<String> = Vec::new();
 
-    let compile_args = vec![
+    match eval_mode {
+        EvalMode::CppIo => {
+            fs::write(compile_session.box_dir.join("main.cpp"), source_code.as_bytes())
+                .await
+                .context("Nie udało się zapisać main.cpp w piaskownicy")?;
+
+            compiler_cmd.extend([
+                "/usr/bin/g++".to_string(),
+                "-O2".to_string(),
+                "-std=c++20".to_string(),
+                "main.cpp".to_string(),
+                "-o".to_string(),
+                "main".to_string(),
+            ]);
+        }
+        EvalMode::CUnit => {
+            let rel = harness_rel_path
+                .context("Zadanie w trybie `c_unit` wymaga ustawionego `harness_path`")?;
+            let host_harness = resolve_safe_problem_path(&config.problems_dir, rel)?;
+            let harness_bytes = fs::read(&host_harness).await.with_context(|| {
+                format!(
+                    "Brak pliku testów jednostkowych C: {}",
+                    host_harness.display()
+                )
+            })?;
+
+            fs::write(
+                compile_session.box_dir.join("solution.c"),
+                source_code.as_bytes(),
+            )
+            .await
+            .context("Nie udało się zapisać solution.c w piaskownicy")?;
+
+            fs::write(compile_session.box_dir.join("harness.c"), &harness_bytes)
+                .await
+                .context("Nie udało się zapisać harness.c w piaskownicy")?;
+
+            compiler_cmd.extend([
+                "/usr/bin/gcc".to_string(),
+                "-O1".to_string(),
+                "-g".to_string(),
+                "-std=c17".to_string(),
+                "-Wall".to_string(),
+                "-Wextra".to_string(),
+                "-fsanitize=address,undefined".to_string(),
+                "-fno-omit-frame-pointer".to_string(),
+                "solution.c".to_string(),
+                "harness.c".to_string(),
+                "-o".to_string(),
+                "main".to_string(),
+            ]);
+        }
+    }
+
+    let mut compile_args = vec![
         "--cg".to_string(),
         format!("--box-id={}", config.worker_box_id),
         format!("--processes={}", config.compile_max_processes),
@@ -174,13 +251,8 @@ pub async fn compile_cpp(config: &Config, source_code: &str) -> Result<Compilati
         "--stderr=compile.err".to_string(),
         "--run".to_string(),
         "--".to_string(),
-        "/usr/bin/g++".to_string(),
-        "-O2".to_string(),
-        "-std=c++20".to_string(),
-        "main.cpp".to_string(),
-        "-o".to_string(),
-        "main".to_string(),
     ];
+    compile_args.extend(compiler_cmd);
 
     let host_compile_timeout = Duration::from_secs_f64(config.compile_wall_time_limit_sec + 5.0);
     timeout(
@@ -198,7 +270,7 @@ pub async fn compile_cpp(config: &Config, source_code: &str) -> Result<Compilati
         .await
         .context("Brak pliku `--meta` po zakończeniu kompilacji")?;
     let compile_meta = IsolateMeta::parse(&compile_meta_raw);
-    debug!(?compile_meta, "Zakończono kompilację w isolate");
+    debug!(?compile_meta, "Zakończono kompilację zgłoszenia w isolate");
 
     if compile_meta.status.as_deref() == Some("XX") {
         compile_session.cleanup().await;
@@ -208,11 +280,11 @@ pub async fn compile_cpp(config: &Config, source_code: &str) -> Result<Compilati
         );
     }
 
-    let compiler_stderr = read_truncated_utf8(
+    let compiler_stderr = read_truncated_utf8_safe(
         &compile_session.box_dir.join("compile.err"),
         MAX_COMPILER_OUTPUT_BYTES,
     )
-    .await;
+    .await?;
 
     let compilation_succeeded = compile_meta.status.is_none()
         && compile_meta.exitcode == Some(0)
@@ -233,9 +305,26 @@ pub async fn compile_cpp(config: &Config, source_code: &str) -> Result<Compilati
         });
     }
 
-    let compiled_binary = fs::read(compile_session.box_dir.join("main"))
-        .await
-        .context("Kompilacja zwróciła kod 0, ale brak pliku wynikowego `main`")?;
+    let max_bin_bytes = (config.compile_fsize_kb as usize) * 1024;
+    let compiled_binary = match read_sandbox_regular_file_bounded(
+        &compile_session.box_dir.join("main"),
+        max_bin_bytes,
+    )
+    .await?
+    {
+        BoundedFileRead::Complete(bytes) => bytes,
+        BoundedFileRead::ExceededLimit(_) => {
+            compile_session.cleanup().await;
+            return Ok(CompilationOutcome::CompilationError {
+                compiler_output: "Plik wynikowy kompilacji przekroczył dopuszczalny rozmiar."
+                    .to_string(),
+            });
+        }
+        BoundedFileRead::MissingOrIrregular => {
+            compile_session.cleanup().await;
+            bail!("Kompilacja zwróciła kod 0, ale plik regularny `main` nie istnieje");
+        }
+    };
 
     let compiler_output = if compiler_stderr.trim().is_empty() {
         None
@@ -251,15 +340,115 @@ pub async fn compile_cpp(config: &Config, source_code: &str) -> Result<Compilati
     })
 }
 
-/// Wykonuje skompilowaną binarkę na JEDNYM przypadku testowym w świeżej sesji `isolate --cg`.
-///
-/// Dlaczego każdy test dostaje własny `--init` oraz `--cleanup`?
-/// 1. Pełna izolacja między testami: rozwiązanie nie może zostawić plików tymczasowych na kolejny test.
-/// 2. Dokładny pomiar pamięci `cgroups v2` per test: `memory.peak` grupy kontrolnej startuje od zera
-///    dla każdego testu osobno, więc duży test nr 1 nie zawyża `memory_kb` małego testu nr 2.
+/// Kompiluje sprawdzaczkę `testlib.h` wewnątrz `isolate` (z cachem w pamięci dla niezmienionego źródła).
+pub async fn get_or_compile_checker(config: &Config, checker_rel_path: &str) -> Result<Vec<u8>> {
+    let checker_host_path = resolve_safe_problem_path(&config.problems_dir, checker_rel_path)?;
+    let checker_src = fs::read(&checker_host_path).await.with_context(|| {
+        format!(
+            "Brak pliku źródłowego sprawdzaczki: {}",
+            checker_host_path.display()
+        )
+    })?;
+
+    {
+        let cache = CHECKER_BINARY_CACHE.lock().await;
+        if let Some((cached_src, cached_bin)) = cache.get(checker_rel_path) {
+            if cached_src == &checker_src {
+                return Ok(cached_bin.clone());
+            }
+        }
+    }
+
+    let testlib_path = config.include_dir.join("testlib.h");
+    let testlib_bytes = fs::read(&testlib_path).await.with_context(|| {
+        format!(
+            "Brak nagłówka testlib.h pod ścieżką: {}",
+            testlib_path.display()
+        )
+    })?;
+
+    info!(checker = checker_rel_path, "Kompiluję sprawdzaczkę testlib.h wewnątrz isolate...");
+
+    let mut session = IsolateSession::init(&config.isolate_bin, config.worker_box_id).await?;
+    fs::write(session.box_dir.join("testlib.h"), &testlib_bytes).await?;
+    fs::write(session.box_dir.join("checker.cpp"), &checker_src).await?;
+
+    let args = vec![
+        "--cg".to_string(),
+        format!("--box-id={}", config.worker_box_id),
+        format!("--processes={}", config.compile_max_processes),
+        format!("--time={:.2}", config.compile_time_limit_sec),
+        format!("--wall-time={:.2}", config.compile_wall_time_limit_sec),
+        format!("--cg-mem={}", config.compile_cg_mem_kb),
+        format!("--fsize={}", config.compile_fsize_kb),
+        "--env=PATH=/usr/bin:/bin".to_string(),
+        format!("--meta={}", session.meta_path.display()),
+        "--stderr=checker_compile.err".to_string(),
+        "--run".to_string(),
+        "--".to_string(),
+        "/usr/bin/g++".to_string(),
+        "-O1".to_string(),
+        "-std=c++20".to_string(),
+        "-I.".to_string(),
+        "checker.cpp".to_string(),
+        "-o".to_string(),
+        "checker".to_string(),
+    ];
+
+    timeout(
+        Duration::from_secs_f64(config.compile_wall_time_limit_sec + 5.0),
+        Command::new(&config.isolate_bin)
+            .args(&args)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("Host timeout podczas kompilacji sprawdzaczki testlib.h")?
+    .context("Błąd wywołania isolate podczas kompilacji sprawdzaczki")?;
+
+    let meta_raw = fs::read_to_string(&session.meta_path).await?;
+    let meta = IsolateMeta::parse(&meta_raw);
+    let err_txt =
+        read_truncated_utf8_safe(&session.box_dir.join("checker_compile.err"), 8192).await?;
+
+    if meta.status.is_some() || meta.exitcode != Some(0) || meta.cg_oom_killed {
+        session.cleanup().await;
+        bail!(
+            "Nie udało się skompilować sprawdzaczki '{}': {}",
+            checker_rel_path,
+            err_txt.trim()
+        );
+    }
+
+    let max_bin_bytes = (config.compile_fsize_kb as usize) * 1024;
+    let checker_bin = match read_sandbox_regular_file_bounded(
+        &session.box_dir.join("checker"),
+        max_bin_bytes,
+    )
+    .await?
+    {
+        BoundedFileRead::Complete(bytes) => bytes,
+        _ => {
+            session.cleanup().await;
+            bail!("Brak poprawnej binarki `checker` po kompilacji sprawdzaczki");
+        }
+    };
+
+    session.cleanup().await;
+
+    let mut cache = CHECKER_BINARY_CACHE.lock().await;
+    cache.insert(checker_rel_path.to_string(), (checker_src, checker_bin.clone()));
+
+    Ok(checker_bin)
+}
+
+/// Wykonuje skompilowaną binarkę na JEDNYM przypadku testowym w świeżej sesji `isolate --cg`,
+/// a w razie obecności `compiled_checker` weryfikuje odpowiedź w osobnej sesji `isolate`.
 pub async fn run_single_test(
     config: &Config,
+    eval_mode: EvalMode,
     compiled_binary: &[u8],
+    compiled_checker: Option<&[u8]>,
     limits: ProblemLimits,
     test_case: &TestCaseSpec,
 ) -> Result<TestRunOutcome> {
@@ -288,6 +477,9 @@ pub async fn run_single_test(
     let wall_time_limit_sec = (time_limit_sec * 2.5).max(3.0);
     let cg_mem_limit_kb = limits.memory_limit_kb as u32;
 
+    // =========================================================================
+    // KROK A: Uruchomienie kodu studenta (BEZ pliku odpowiedzi wzorcowej i BEZ sprawdzaczki w /box!)
+    // =========================================================================
     let mut run_session = IsolateSession::init(&config.isolate_bin, config.worker_box_id).await?;
 
     let bin_path = run_session.box_dir.join("main");
@@ -298,12 +490,11 @@ pub async fn run_single_test(
         .await
         .context("Nie udało się nadać uprawnień +x binarce `main`")?;
 
-    let sandbox_input_path = run_session.box_dir.join("input.in");
-    fs::write(&sandbox_input_path, &input_bytes)
+    fs::write(run_session.box_dir.join("input.in"), &input_bytes)
         .await
         .context("Nie udało się zapisać pliku `input.in` w piaskownicy")?;
 
-    let run_args = vec![
+    let mut run_args = vec![
         "--cg".to_string(),
         format!("--box-id={}", config.worker_box_id),
         "--processes=1".to_string(),
@@ -316,10 +507,27 @@ pub async fn run_single_test(
         "--stdin=input.in".to_string(),
         "--stdout=user.out".to_string(),
         "--stderr=user.err".to_string(),
-        "--run".to_string(),
-        "--".to_string(),
-        "./main".to_string(),
     ];
+
+    // Dlaczego przy C + ASan/UBSan ustawiamy `ASAN_OPTIONS=detect_leaks=0`?
+    // GCC domyślnie uruchamia na końcu programu LeakSanitizer, który wywołuje `fork()` + `ptrace()`.
+    // Wewnątrz `isolate --processes=1` (`pids.max = 1` w cgroups v2) `fork()` kończy się błędem EAGAIN,
+    // co powodowałoby fałszywe RE na każdym poprawnym programie C. Wyłączenie LSan zachowuje pełną
+    // detekcję błędów pamięci ASan (buffer overflow, use-after-free, double-free) przy `pids.max = 1`.
+    if eval_mode == EvalMode::CUnit {
+        run_args.push(
+            "--env=ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=0:exitcode=101:color=never"
+                .to_string(),
+        );
+        run_args.push(
+            "--env=UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1:exitcode=102:color=never"
+                .to_string(),
+        );
+    }
+
+    run_args.push("--run".to_string());
+    run_args.push("--".to_string());
+    run_args.push("./main".to_string());
 
     let host_run_timeout =
         Duration::from_secs_f64(wall_time_limit_sec + config.run_extra_time_sec + 5.0);
@@ -359,22 +567,244 @@ pub async fn run_single_test(
         );
     }
 
-    let user_out_path = run_session.box_dir.join("user.out");
-    let status =
-        evaluate_verdict(&run_meta, cg_mem_limit_kb, &user_out_path, &expected_output).await?;
+    let time_ms = run_meta.time_ms();
+    let memory_kb = run_meta.cg_mem_kb;
+
+    // 1. Sprawdzenie MLE / TLE / RE z pliku `--meta`
+    let hit_mem_ceiling = run_meta
+        .cg_mem_kb
+        .map(|mem| mem as u32 >= cg_mem_limit_kb)
+        .unwrap_or(false);
+
+    if run_meta.cg_oom_killed || (hit_mem_ceiling && run_meta.status.is_some()) {
+        run_session.cleanup().await;
+        return Ok(TestRunOutcome {
+            status: SubmissionStatus::MemoryLimitExceeded,
+            execution_time_ms: time_ms,
+            memory_kb,
+            diagnostic: None,
+        });
+    }
+
+    if run_meta.status.as_deref() == Some("TO") {
+        run_session.cleanup().await;
+        return Ok(TestRunOutcome {
+            status: SubmissionStatus::TimeLimitExceeded,
+            execution_time_ms: time_ms,
+            memory_kb,
+            diagnostic: None,
+        });
+    }
+
+    if matches!(run_meta.status.as_deref(), Some("RE") | Some("SG"))
+        || run_meta.exitcode != Some(0)
+    {
+        let stderr_txt = read_truncated_utf8_safe(
+            &run_session.box_dir.join("user.err"),
+            MAX_SANITIZER_STDERR_BYTES,
+        )
+        .await?;
+        let diag = extract_sanitizer_diagnostic(&stderr_txt);
+        run_session.cleanup().await;
+        return Ok(TestRunOutcome {
+            status: SubmissionStatus::RuntimeError,
+            execution_time_ms: time_ms,
+            memory_kb,
+            diagnostic: diag,
+        });
+    }
+
+    let user_out_read = read_sandbox_regular_file_bounded(
+        &run_session.box_dir.join("user.out"),
+        MAX_USER_OUTPUT_BYTES,
+    )
+    .await?;
 
     run_session.cleanup().await;
 
-    Ok(TestRunOutcome {
-        status,
-        execution_time_ms: run_meta.time_ms(),
-        memory_kb: run_meta.cg_mem_kb,
-    })
+    let actual_bytes = match user_out_read {
+        BoundedFileRead::Complete(bytes) => bytes,
+        BoundedFileRead::ExceededLimit(_) | BoundedFileRead::MissingOrIrregular => {
+            return Ok(TestRunOutcome {
+                status: SubmissionStatus::WrongAnswer,
+                execution_time_ms: time_ms,
+                memory_kb,
+                diagnostic: None,
+            });
+        }
+    };
+
+    // =========================================================================
+    // KROK B: Weryfikacja wyjścia — osobna piaskownica ze sprawdzaczką `testlib.h` LUB porównanie wzorca
+    // =========================================================================
+    if let Some(checker_elf) = compiled_checker {
+        let status = run_testlib_checker_in_isolate(
+            config,
+            checker_elf,
+            &input_bytes,
+            &actual_bytes,
+            expected_output.as_bytes(),
+        )
+        .await?;
+
+        return Ok(TestRunOutcome {
+            status,
+            execution_time_ms: time_ms,
+            memory_kb,
+            diagnostic: None,
+        });
+    }
+
+    let Ok(actual_output) = std::str::from_utf8(&actual_bytes) else {
+        return Ok(TestRunOutcome {
+            status: SubmissionStatus::WrongAnswer,
+            execution_time_ms: time_ms,
+            memory_kb,
+            diagnostic: None,
+        });
+    };
+
+    if outputs_match(actual_output, &expected_output) {
+        Ok(TestRunOutcome {
+            status: SubmissionStatus::Ok,
+            execution_time_ms: time_ms,
+            memory_kb,
+            diagnostic: None,
+        })
+    } else {
+        let diag = if eval_mode == EvalMode::CUnit && actual_output.starts_with("FAIL:") {
+            Some("Asercja testu jednostkowego nie powiodła się".to_string())
+        } else {
+            None
+        };
+        Ok(TestRunOutcome {
+            status: SubmissionStatus::WrongAnswer,
+            execution_time_ms: time_ms,
+            memory_kb,
+            diagnostic: diag,
+        })
+    }
 }
 
-/// Chroni przed wyjściem poza katalog `problems_dir` (Path Traversal, np. `../../etc/passwd`),
-/// gdyby w tabeli `test_cases` znalazła się niepoprawna ścieżka względna.
-fn resolve_safe_problem_path(problems_dir: &Path, relative_path: &str) -> Result<PathBuf> {
+/// Uruchamia skompilowaną sprawdzaczkę `testlib.h` w ODDZIELNEJ sesji `isolate`
+/// (`./checker input.in user.out answer.ans`).
+///
+/// Konwencja kodów wyjścia `testlib.h`:
+/// - `0` (`_ok`) -> `OK`
+/// - `3` (`_fail`) lub crash/timeout sprawdzaczki -> błąd wewnętrzny sędziego (`Err` -> `SE`)
+/// - pozostałe kody (`1` = `_wa`, `2` = `_pe`, itd.) -> `WA`
+async fn run_testlib_checker_in_isolate(
+    config: &Config,
+    checker_elf: &[u8],
+    input_bytes: &[u8],
+    user_out_bytes: &[u8],
+    answer_bytes: &[u8],
+) -> Result<SubmissionStatus> {
+    let mut chk_session = IsolateSession::init(&config.isolate_bin, config.worker_box_id).await?;
+
+    let chk_path = chk_session.box_dir.join("checker");
+    fs::write(&chk_path, checker_elf).await?;
+    fs::set_permissions(&chk_path, std::fs::Permissions::from_mode(0o755)).await?;
+
+    fs::write(chk_session.box_dir.join("input.in"), input_bytes).await?;
+    fs::write(chk_session.box_dir.join("user.out"), user_out_bytes).await?;
+    fs::write(chk_session.box_dir.join("answer.ans"), answer_bytes).await?;
+
+    let args = vec![
+        "--cg".to_string(),
+        format!("--box-id={}", config.worker_box_id),
+        "--processes=1".to_string(),
+        "--time=5.0".to_string(),
+        "--wall-time=10.0".to_string(),
+        "--cg-mem=262144".to_string(),
+        "--fsize=4096".to_string(),
+        format!("--meta={}", chk_session.meta_path.display()),
+        "--stdout=checker.out".to_string(),
+        "--stderr=checker.err".to_string(),
+        "--run".to_string(),
+        "--".to_string(),
+        "./checker".to_string(),
+        "input.in".to_string(),
+        "user.out".to_string(),
+        "answer.ans".to_string(),
+    ];
+
+    timeout(
+        Duration::from_secs(15),
+        Command::new(&config.isolate_bin)
+            .args(&args)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("Host timeout podczas działania sprawdzaczki testlib.h")?
+    .context("Błąd wywołania isolate dla sprawdzaczki testlib.h")?;
+
+    let meta_raw = fs::read_to_string(&chk_session.meta_path).await?;
+    let meta = IsolateMeta::parse(&meta_raw);
+    chk_session.cleanup().await;
+
+    if meta.status.as_deref() == Some("XX")
+        || meta.status.as_deref() == Some("TO")
+        || meta.status.as_deref() == Some("SG")
+        || meta.cg_oom_killed
+        || meta.exitcode == Some(3)
+    {
+        bail!(
+            "Sprawdzaczka testlib.h zgłosiła błąd wewnętrzny (status={:?}, exitcode={:?})",
+            meta.status,
+            meta.exitcode
+        );
+    }
+
+    if meta.status.is_none() && meta.exitcode == Some(0) {
+        Ok(SubmissionStatus::Ok)
+    } else {
+        Ok(SubmissionStatus::WrongAnswer)
+    }
+}
+
+/// Wyciąga zwięzły, bezpieczny opis błędu ASan / UBSan z `stderr` (bez wycieku danych wejściowych).
+pub fn extract_sanitizer_diagnostic(stderr: &str) -> Option<String> {
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if let Some(idx) = trimmed.find("ERROR: AddressSanitizer:") {
+            let summary = trimmed[idx + "ERROR: ".len()..]
+                .split(" on address ")
+                .next()
+                .unwrap_or("AddressSanitizer error")
+                .trim();
+            return Some(truncate_chars(summary, 120));
+        }
+        if let Some(idx) = trimmed.find("runtime error:") {
+            let prefix = trimmed[..idx].trim().trim_end_matches(':');
+            let reason = trimmed[idx + "runtime error:".len()..].trim();
+            let combined = if prefix.starts_with("solution.c:") {
+                format!("UBSan ({prefix}): {reason}")
+            } else {
+                format!("UBSan: {reason}")
+            };
+            return Some(truncate_chars(&combined, 120));
+        }
+    }
+    None
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Chroni przed wyjściem poza katalog `problems_dir` (Path Traversal, np. `../../etc/passwd`).
+pub(crate) fn resolve_safe_problem_path(
+    problems_dir: &Path,
+    relative_path: &str,
+) -> Result<PathBuf> {
     let rel = Path::new(relative_path);
     if rel.as_os_str().is_empty() {
         bail!("Ścieżka pliku testowego w bazie danych jest pusta");
@@ -383,55 +813,81 @@ fn resolve_safe_problem_path(problems_dir: &Path, relative_path: &str) -> Result
         match comp {
             Component::Normal(_) | Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                bail!("Niedozwolona ścieżka pliku testowego poza katalogiem zadań: {relative_path}");
+                bail!(
+                    "Niedozwolona ścieżka pliku testowego poza katalogiem zadań: {relative_path}"
+                );
             }
         }
     }
     Ok(problems_dir.join(rel))
 }
 
-async fn evaluate_verdict(
-    meta: &IsolateMeta,
-    cg_mem_limit_kb: u32,
-    user_out_path: &Path,
-    expected_output: &str,
-) -> Result<SubmissionStatus> {
-    let hit_mem_ceiling = meta
-        .cg_mem_kb
-        .map(|mem| mem as u32 >= cg_mem_limit_kb)
-        .unwrap_or(false);
-
-    if meta.cg_oom_killed || (hit_mem_ceiling && meta.status.is_some()) {
-        return Ok(SubmissionStatus::MemoryLimitExceeded);
-    }
-
-    if meta.status.as_deref() == Some("TO") {
-        return Ok(SubmissionStatus::TimeLimitExceeded);
-    }
-
-    if matches!(meta.status.as_deref(), Some("RE") | Some("SG")) || meta.exitcode != Some(0) {
-        return Ok(SubmissionStatus::RuntimeError);
-    }
-
-    let metadata = fs::metadata(user_out_path)
+async fn read_sandbox_regular_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<BoundedFileRead> {
+    let path_owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_sandbox_regular_file_sync(&path_owned, max_bytes))
         .await
-        .context("Brak pliku `user.out` po poprawnym zakończeniu programu")?;
-    if metadata.len() as usize > MAX_USER_OUTPUT_BYTES {
-        return Ok(SubmissionStatus::WrongAnswer);
-    }
+        .context("Zadanie odczytu pliku z piaskownicy zostało przerwane")?
+}
 
-    let actual_bytes = fs::read(user_out_path)
-        .await
-        .context("Nie udało się odczytać `user.out`")?;
-
-    let Ok(actual_output) = std::str::from_utf8(&actual_bytes) else {
-        return Ok(SubmissionStatus::WrongAnswer);
+fn read_sandbox_regular_file_sync(path: &Path, max_bytes: usize) -> Result<BoundedFileRead> {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(err) => {
+            let raw = err.raw_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound
+                || matches!(
+                    raw,
+                    Some(libc::ELOOP)
+                        | Some(libc::EISDIR)
+                        | Some(libc::ENXIO)
+                        | Some(libc::EACCES)
+                )
+            {
+                return Ok(BoundedFileRead::MissingOrIrregular);
+            }
+            return Err(err)
+                .with_context(|| format!("Błąd otwierania pliku piaskownicy: {}", path.display()));
+        }
     };
 
-    if outputs_match(actual_output, expected_output) {
-        Ok(SubmissionStatus::Ok)
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Błąd `fstat` na pliku piaskownicy: {}", path.display()))?;
+
+    if !meta.file_type().is_file() {
+        return Ok(BoundedFileRead::MissingOrIrregular);
+    }
+
+    let cap = meta.len().min((max_bytes + 1) as u64) as usize;
+    let mut buf = Vec::with_capacity(cap);
+    file.take((max_bytes as u64) + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("Błąd odczytu danych z pliku: {}", path.display()))?;
+
+    if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+        Ok(BoundedFileRead::ExceededLimit(buf))
     } else {
-        Ok(SubmissionStatus::WrongAnswer)
+        Ok(BoundedFileRead::Complete(buf))
+    }
+}
+
+async fn read_truncated_utf8_safe(path: &Path, max_bytes: usize) -> Result<String> {
+    match read_sandbox_regular_file_bounded(path, max_bytes).await? {
+        BoundedFileRead::Complete(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        BoundedFileRead::ExceededLimit(bytes) => {
+            let mut s = String::from_utf8_lossy(&bytes).into_owned();
+            s.push_str("\n... [ucięto dalszą część komunikatu]");
+            Ok(s)
+        }
+        BoundedFileRead::MissingOrIrregular => Ok(String::new()),
     }
 }
 
@@ -447,22 +903,11 @@ pub fn outputs_match(actual: &str, expected: &str) -> bool {
     normalize(actual) == normalize(expected)
 }
 
-async fn read_truncated_utf8(path: &Path, max_bytes: usize) -> String {
-    let Ok(bytes) = fs::read(path).await else {
-        return String::new();
-    };
-    if bytes.len() <= max_bytes {
-        String::from_utf8_lossy(&bytes).into_owned()
-    } else {
-        let mut truncated = String::from_utf8_lossy(&bytes[..max_bytes]).into_owned();
-        truncated.push_str("\n... [ucięto dalszą część komunikatu]");
-        truncated
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
 
     #[test]
     fn parses_oom_meta_correctly() {
@@ -490,5 +935,59 @@ mod tests {
         assert!(resolve_safe_problem_path(base, "../etc/passwd").is_err());
         assert!(resolve_safe_problem_path(base, "/etc/passwd").is_err());
         assert!(resolve_safe_problem_path(base, "").is_err());
+    }
+
+    #[test]
+    fn extracts_asan_and_ubsan_summaries_cleanly() {
+        let asan = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000014 at pc 0x555";
+        assert_eq!(
+            extract_sanitizer_diagnostic(asan).as_deref(),
+            Some("AddressSanitizer: heap-buffer-overflow")
+        );
+
+        let ubsan = "solution.c:12:18: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'";
+        assert!(extract_sanitizer_diagnostic(ubsan)
+            .unwrap()
+            .starts_with("UBSan (solution.c:12:18): signed integer overflow"));
+    }
+
+    #[test]
+    fn safe_reader_enforces_limit_and_rejects_symlinks_and_fifos() {
+        let dir =
+            std::env::temp_dir().join(format!("pw_judge_safe_read_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let regular = dir.join("ok.out");
+        std::fs::write(&regular, b"42\n").unwrap();
+        assert_eq!(
+            read_sandbox_regular_file_sync(&regular, 10).unwrap(),
+            BoundedFileRead::Complete(b"42\n".to_vec())
+        );
+
+        let big = dir.join("big.out");
+        std::fs::write(&big, b"0123456789ABCDEF").unwrap();
+        assert_eq!(
+            read_sandbox_regular_file_sync(&big, 5).unwrap(),
+            BoundedFileRead::ExceededLimit(b"01234".to_vec())
+        );
+
+        let link = dir.join("symlink.out");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        assert_eq!(
+            read_sandbox_regular_file_sync(&link, 100).unwrap(),
+            BoundedFileRead::MissingOrIrregular
+        );
+
+        let fifo = dir.join("pipe.out");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+        assert_eq!(
+            read_sandbox_regular_file_sync(&fifo, 100).unwrap(),
+            BoundedFileRead::MissingOrIrregular
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

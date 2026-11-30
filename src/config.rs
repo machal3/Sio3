@@ -11,16 +11,18 @@ pub struct Config {
     pub listen_addr: String,
     pub isolate_bin: PathBuf,
     pub problems_dir: PathBuf,
+    pub include_dir: PathBuf,
+    pub frontend_dist_dir: PathBuf,
     pub worker_box_id: u32,
 
-    // Twarde limity kompilacji g++ wewnątrz isolate (ochrona przed fork-bombami i szablonami C++)
+    // Twarde limity kompilacji g++/gcc wewnątrz isolate
     pub compile_time_limit_sec: f64,
     pub compile_wall_time_limit_sec: f64,
     pub compile_cg_mem_kb: u32,
     pub compile_max_processes: u32,
     pub compile_fsize_kb: u32,
 
-    // Stałe bezpieczeństwa dla pojedynczego uruchomienia testu (limity CPU i RAM pochodzą z tabeli `problems`)
+    // Stałe bezpieczeństwa dla pojedynczego uruchomienia testu
     pub run_extra_time_sec: f64,
     pub run_fsize_kb: u32,
 }
@@ -47,6 +49,14 @@ impl Config {
             env::var("PROBLEMS_DIR").unwrap_or_else(|_| "./problems".to_string()),
         );
 
+        let include_dir = PathBuf::from(
+            env::var("INCLUDE_DIR").unwrap_or_else(|_| "./include".to_string()),
+        );
+
+        let frontend_dist_dir = PathBuf::from(
+            env::var("FRONTEND_DIST_DIR").unwrap_or_else(|_| "./frontend/dist".to_string()),
+        );
+
         let worker_box_id = env::var("WORKER_BOX_ID")
             .unwrap_or_else(|_| "1".to_string())
             .parse::<u32>()
@@ -59,6 +69,8 @@ impl Config {
             listen_addr,
             isolate_bin,
             problems_dir,
+            include_dir,
+            frontend_dist_dir,
             worker_box_id,
             compile_time_limit_sec: 10.0,
             compile_wall_time_limit_sec: 15.0,

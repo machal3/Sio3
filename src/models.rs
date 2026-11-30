@@ -1,5 +1,25 @@
+use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+/// Tryb ewaluacji zadania skonfigurowany w tabeli `problems`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalMode {
+    /// Klasyczny program C++20 (`stdin` -> `stdout`), oceniany porównaniem tekstu lub sprawdzaczką `testlib.h`.
+    CppIo,
+    /// Moduł w języku C17 kompilowany z `-fsanitize=address,undefined` i linkowany z testami jednostkowymi (`harness.c`).
+    CUnit,
+}
+
+impl EvalMode {
+    pub fn from_db_str(raw: &str) -> Result<Self> {
+        match raw {
+            "cpp_io" => Ok(Self::CppIo),
+            "c_unit" => Ok(Self::CUnit),
+            other => bail!("Nieznany tryb ewaluacji zadania w bazie: {other}"),
+        }
+    }
+}
 
 /// Wszystkie dozwolone stany zgłoszenia oraz pojedynczego testu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +68,7 @@ pub struct TestCaseSpec {
     pub expected_output_path: String,
 }
 
-/// Wynik etapu kompilacji C++20 w `isolate`.
+/// Wynik etapu kompilacji C++20 lub C17+ASan/UBSan w `isolate`.
 #[derive(Debug)]
 pub enum CompilationOutcome {
     Success {
@@ -61,17 +81,15 @@ pub enum CompilationOutcome {
 }
 
 /// Wynik pojedynczego przypadku testowego wykonanego w `isolate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestRunOutcome {
     pub status: SubmissionStatus,
     pub execution_time_ms: Option<i32>,
     pub memory_kb: Option<i32>,
+    pub diagnostic: Option<String>,
 }
 
-/// Wylicza końcowy werdykt zgłoszenia na podstawie listy wyników testów (styl SIO2 / OI):
-/// - `OK` wtedy i tylko wtedy, gdy wszystkie testy zakończyły się `OK`,
-/// - w przeciwnym razie zwraca status pierwszego testu (wg `ordinal`), który nie uzyskał `OK`,
-/// - czas oraz pamięć zgłoszenia to maksimum (`MAX`) ze wszystkich uruchomionych testów.
+/// Wylicza końcowy werdykt zgłoszenia na podstawie listy wyników testów (styl SIO2 / OI).
 pub fn aggregate_test_outcomes(outcomes: &[TestRunOutcome]) -> TestRunOutcome {
     let overall_status = outcomes
         .iter()
@@ -86,6 +104,7 @@ pub fn aggregate_test_outcomes(outcomes: &[TestRunOutcome]) -> TestRunOutcome {
         status: overall_status,
         execution_time_ms: max_time_ms,
         memory_kb: max_memory_kb,
+        diagnostic: None,
     }
 }
 
@@ -103,6 +122,25 @@ pub struct CreateSubmissionResponse {
     pub status: String,
 }
 
+/// Parametry zapytania `GET /submissions?problem_id=...&limit=...`.
+#[derive(Debug, Deserialize)]
+pub struct ListSubmissionsQuery {
+    pub problem_id: Option<i32>,
+    pub limit: Option<i64>,
+}
+
+/// Skrócony wiersz historii ostatnich zgłoszeń (bez `source_code`).
+#[derive(Debug, Serialize)]
+pub struct SubmissionSummaryDto {
+    pub id: i64,
+    pub problem_id: i32,
+    pub problem_title: String,
+    pub status: String,
+    pub execution_time_ms: Option<i32>,
+    pub memory_kb: Option<i32>,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Pojedynczy wiersz raportu testowego zwracany w `GET /submissions/:id`.
 #[derive(Debug, Serialize)]
 pub struct TestResultDto {
@@ -112,14 +150,15 @@ pub struct TestResultDto {
     pub status: String,
     pub execution_time_ms: Option<i32>,
     pub memory_kb: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
 }
 
-/// Pełny widok zgłoszenia wraz z werdyktami cząstkowymi dla każdego testu osobno.
+/// Publiczny widok zgłoszenia zwracany przez `GET /submissions/:id` (bez `source_code`).
 #[derive(Debug, Serialize)]
 pub struct SubmissionDto {
     pub id: i64,
     pub problem_id: i32,
-    pub source_code: String,
     pub status: String,
     pub execution_time_ms: Option<i32>,
     pub memory_kb: Option<i32>,
@@ -134,18 +173,24 @@ pub struct ProblemSummaryDto {
     pub id: i32,
     pub slug: String,
     pub title: String,
+    pub eval_mode: String,
+    pub has_custom_checker: bool,
     pub time_limit_ms: i32,
     pub memory_limit_kb: i32,
     pub test_count: i64,
 }
 
-/// Publiczna metadana przypadku testowego (bez ujawniania ścieżek i treści ukrytych testów).
+/// Publiczna metadana przypadku testowego.
 #[derive(Debug, Serialize)]
 pub struct ProblemTestCaseInfoDto {
     pub id: i64,
     pub ordinal: i32,
     pub name: String,
     pub is_sample: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_input: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_output: Option<String>,
 }
 
 /// Szczegóły zadania zwracane przez `GET /problems/:id`.
@@ -155,6 +200,9 @@ pub struct ProblemDetailDto {
     pub slug: String,
     pub title: String,
     pub statement: String,
+    pub eval_mode: String,
+    pub has_custom_checker: bool,
+    pub starter_code: String,
     pub time_limit_ms: i32,
     pub memory_limit_kb: i32,
     pub test_cases: Vec<ProblemTestCaseInfoDto>,
@@ -171,11 +219,13 @@ mod tests {
                 status: SubmissionStatus::Ok,
                 execution_time_ms: Some(2),
                 memory_kb: Some(460),
+                diagnostic: None,
             },
             TestRunOutcome {
                 status: SubmissionStatus::Ok,
                 execution_time_ms: Some(15),
                 memory_kb: Some(1024),
+                diagnostic: None,
             },
         ];
         let summary = aggregate_test_outcomes(&all_ok);
@@ -188,16 +238,19 @@ mod tests {
                 status: SubmissionStatus::Ok,
                 execution_time_ms: Some(2),
                 memory_kb: Some(468),
+                diagnostic: None,
             },
             TestRunOutcome {
                 status: SubmissionStatus::WrongAnswer,
                 execution_time_ms: Some(3),
                 memory_kb: Some(472),
+                diagnostic: None,
             },
             TestRunOutcome {
                 status: SubmissionStatus::TimeLimitExceeded,
                 execution_time_ms: Some(1100),
                 memory_kb: Some(512),
+                diagnostic: None,
             },
         ];
         let summary_mixed = aggregate_test_outcomes(&mixed);

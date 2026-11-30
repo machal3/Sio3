@@ -1,15 +1,11 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use redis::aio::MultiplexedConnection;
 use redis::AsyncConnectionConfig;
+use tokio::time::timeout;
 
 /// Cienka warstwa kolejki FIFO w Redisie oparta o parę `LPUSH` + `BRPOP`.
-///
-/// Dlaczego `LPUSH` + `BRPOP`?
-/// `LPUSH` odkłada nowe ID na początek (lewą stronę) listy w czasie O(1),
-/// natomiast `BRPOP` zdejmuje najstarsze ID z końca (prawej strony) listy,
-/// tworząc uczciwą kolejkę FIFO i usypiając połączenie TCP przy pustej kolejce.
 #[derive(Clone)]
 pub struct RedisQueue {
     client: redis::Client,
@@ -27,8 +23,30 @@ impl RedisQueue {
         &self.queue_key
     }
 
-    /// Otwiera dedykowane połączenie asynchroniczne dla workera z dłuższym timeoutem odpowiedzi,
-    /// aby blokujący `BRPOP` nie został przedwcześnie przerwany po stronie klienta.
+    /// Szybki test żywotności połączenia z Redisem wykorzystywany przez endpoint `/health`.
+    pub async fn ping(&self) -> Result<()> {
+        let fut = async {
+            let mut conn = self
+                .client
+                .get_multiplexed_async_connection()
+                .await
+                .context("Brak połączenia z Redisem")?;
+            let pong: String = redis::cmd("PING")
+                .query_async(&mut conn)
+                .await
+                .context("Komenda PING nie powiodła się")?;
+            if pong != "PONG" {
+                bail!("Nieoczekiwana odpowiedź PING z Redisa: {pong}");
+            }
+            Ok(())
+        };
+
+        timeout(Duration::from_millis(1500), fut)
+            .await
+            .context("Przekroczono limit czasu odpowiedzi Redisa (1.5 s)")?
+    }
+
+    /// Otwiera dedykowane połączenie asynchroniczne dla workera z dłuższym timeoutem odpowiedzi.
     pub async fn connect_worker(&self) -> Result<MultiplexedConnection> {
         let cfg = AsyncConnectionConfig::new().set_response_timeout(Duration::from_secs(15));
         self.client
@@ -39,24 +57,29 @@ impl RedisQueue {
 
     /// Wrzuca identyfikator zgłoszenia na kolejkę (`LPUSH`).
     pub async fn enqueue(&self, submission_id: i64) -> Result<()> {
-        let mut conn = self
-            .client
-            .get_multiplexed_async_connection()
-            .await
-            .context("Nie udało się uzyskać połączenia z Redisem w API")?;
+        let fut = async {
+            let mut conn = self
+                .client
+                .get_multiplexed_async_connection()
+                .await
+                .context("Nie udało się uzyskać połączenia z Redisem w API")?;
 
-        let _: usize = redis::cmd("LPUSH")
-            .arg(&self.queue_key)
-            .arg(submission_id)
-            .query_async(&mut conn)
-            .await
-            .context("Błąd wykonania komendy `LPUSH` w Redisie")?;
+            let _: usize = redis::cmd("LPUSH")
+                .arg(&self.queue_key)
+                .arg(submission_id)
+                .query_async(&mut conn)
+                .await
+                .context("Błąd wykonania komendy `LPUSH` w Redisie")?;
 
-        Ok(())
+            Ok(())
+        };
+
+        timeout(Duration::from_millis(1500), fut)
+            .await
+            .context("Przekroczono czas oczekiwania na `LPUSH` w Redisie")?
     }
 
     /// Czeka maksymalnie `timeout_secs` sekund na zgłoszenie z końca kolejki (`BRPOP`).
-    /// Zwraca `Ok(None)`, jeśli w tym oknie czasowym nie pojawiło się nowe zadanie.
     pub async fn dequeue_blocking(
         &self,
         conn: &mut MultiplexedConnection,

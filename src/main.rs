@@ -1,5 +1,6 @@
 mod api;
 mod config;
+mod db;
 mod models;
 mod queue;
 mod sandbox;
@@ -29,43 +30,48 @@ async fn main() -> Result<()> {
 
     let config = Config::from_env()?;
 
-    let db = PgPoolOptions::new()
+    let pool = PgPoolOptions::new()
         .max_connections(10)
         .connect(&config.database_url)
         .await
         .context("Nie udało się połączyć z bazą PostgreSQL")?;
 
-    sqlx::migrate!("./migrations")
-        .run(&db)
-        .await
-        .context("Nie udało się wykonać migracji SQL")?;
+    db::init_and_migrate(&pool).await?;
+    worker::recover_interrupted_submissions(&pool).await?;
 
     let queue = RedisQueue::new(&config.redis_url, config.redis_queue_key.clone())?;
 
-    // Kanał `watch` rozgłasza sygnał zamknięcia do workera po odebraniu Ctrl+C (SIGINT).
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let worker_handle = tokio::spawn(worker::run_worker(
         config.clone(),
-        db.clone(),
+        pool.clone(),
         queue.clone(),
         shutdown_rx,
     ));
 
-    let app = build_router(AppState { db, queue });
+    let app = build_router(AppState {
+        db: pool,
+        queue,
+        problems_dir: config.problems_dir.clone(),
+        frontend_dist_dir: config.frontend_dist_dir.clone(),
+    });
 
     let listener = TcpListener::bind(&config.listen_addr)
         .await
         .with_context(|| format!("Nie udało się zbindować portu HTTP na {}", config.listen_addr))?;
 
-    info!(addr = %config.listen_addr, "Serwer HTTP pw-judge (Etap 2 v0.2) wystartował");
+    info!(
+        addr = %config.listen_addr,
+        static_dir = %config.frontend_dist_dir.display(),
+        "Serwer HTTP pw-judge (Etap 4 v0.4) wystartował"
+    );
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(shutdown_tx))
         .await
         .context("Błąd działania serwera HTTP axum")?;
 
-    // Czekamy, aż worker dokończy aktualnie wykonywany test i wywoła `isolate --cleanup`.
     let _ = worker_handle.await;
 
     info!("System pw-judge zakończył działanie");
