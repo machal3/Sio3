@@ -1,25 +1,29 @@
 import type {
+  AdminUser,
+  BulkGroupTasksAction,
+  CreatedUserCredentials,
+  CurrentUser,
+  GroupMember,
+  ProblemTests,
   CreateSubmissionResponse,
-  HealthResponse,
-  GroupSummary,
+  DeleteGroupTaskCategoryResponse,
   GroupDetail,
   GroupProblem,
+  GroupSummary,
   GroupTaskCategory,
   GroupTaskOrganization,
+  HealthResponse,
   ProblemDetail,
+  ProblemSummary,
   SubmissionDetail,
   SubmissionSummary,
+  UpdateGroupPayload,
+  UpdateProblemPayload,
 } from "./types";
 
-export const adminTokenKey = "pw-judge.admin-token";
-
-export function readAdminToken(): string | null {
-  try { return localStorage.getItem(adminTokenKey); }
-  catch { return null; }
-}
-
-function adminHeaders(token = readAdminToken()): Record<string, string> {
-  return token ? { "X-Admin-Token": token } : {};
+/** Sesja żyje w ciasteczku HttpOnly — przy 401 prosimy AccountAccess o ponowne sprawdzenie /api/auth/me. */
+function notifyIfSessionEnded(res: Response) {
+  if (res.status === 401) window.dispatchEvent(new Event("session-ended"));
 }
 
 async function parseJsonOrError<T>(res: Response): Promise<T> {
@@ -35,13 +39,22 @@ async function parseJsonOrError<T>(res: Response): Promise<T> {
     }
     throw new Error(message);
   }
-  if (!res.headers.get("content-type")?.toLowerCase().includes("application/json")) {
-    throw new Error("Serwer zwrócił stronę HTML zamiast odpowiedzi API. Sprawdź, czy uruchomiono aktualną wersję serwera i czy proxy kieruje /api do backendu.");
+  if (
+    !res.headers
+      .get("content-type")
+      ?.toLowerCase()
+      .includes("application/json")
+  ) {
+    throw new Error(
+      "Serwer zwrócił stronę HTML zamiast odpowiedzi API. Sprawdź, czy uruchomiono aktualną wersję serwera i czy proxy kieruje /api do backendu."
+    );
   }
   return (await res.json()) as T;
 }
 
-export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
+export async function fetchHealth(
+  signal?: AbortSignal
+): Promise<HealthResponse> {
   const res = await fetch("/api/health", { signal });
   if (!res.ok && res.status !== 503) {
     throw new Error(`HTTP ${res.status}`);
@@ -49,24 +62,39 @@ export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse>
   return (await res.json()) as HealthResponse;
 }
 
+export async function fetchAllProblems(
+  signal?: AbortSignal
+): Promise<ProblemSummary[]> {
+  const res = await fetch("/api/problems", { signal });
+  return parseJsonOrError<ProblemSummary[]>(res);
+}
+
 export async function fetchProblemDetail(
   id: number,
   signal?: AbortSignal
 ): Promise<ProblemDetail> {
-  const res = await fetch(`/api/problems/${id}`, { signal, headers: adminHeaders() });
+  const res = await fetch(`/api/problems/${id}`, {
+    signal,
+  });
   return parseJsonOrError<ProblemDetail>(res);
 }
 
 export async function fetchSubmissions(
   problemId?: number,
   limit = 50,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  groupId?: number
 ): Promise<SubmissionSummary[]> {
   const params = new URLSearchParams({ limit: String(limit) });
   if (problemId !== undefined) {
     params.set("problem_id", String(problemId));
   }
-  const res = await fetch(`/api/submissions?${params.toString()}`, { signal, headers: adminHeaders() });
+  if (groupId !== undefined) {
+    params.set("group_id", String(groupId));
+  }
+  const res = await fetch(`/api/submissions?${params.toString()}`, {
+    signal,
+  });
   return parseJsonOrError<SubmissionSummary[]>(res);
 }
 
@@ -74,78 +102,332 @@ export async function fetchSubmissionDetail(
   id: number,
   signal?: AbortSignal
 ): Promise<SubmissionDetail> {
-  const res = await fetch(`/api/submissions/${id}`, { signal, headers: adminHeaders() });
+  const res = await fetch(`/api/submissions/${id}`, {
+    signal,
+  });
   return parseJsonOrError<SubmissionDetail>(res);
 }
 
 export async function submitSolution(
   problemId: number,
   sourceCode: string,
-  groupId?: number
+  groupId?: number,
+  language?: string
 ): Promise<CreateSubmissionResponse> {
   const res = await fetch("/api/submit", {
     method: "POST",
-    headers: { ...adminHeaders(), "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       problem_id: problemId,
       source_code: sourceCode,
       group_id: groupId,
+      language,
     }),
   });
   return parseJsonOrError<CreateSubmissionResponse>(res);
 }
 
-export async function verifyAdmin(token: string, signal?: AbortSignal) {
-  const res = await fetch("/api/admin/session", { headers: adminHeaders(token), signal });
-  if (res.status === 401) return false;
-  return (await parseJsonOrError<{ authenticated: boolean }>(res)).authenticated;
+export async function fetchMe(signal?: AbortSignal) {
+  return parseJsonOrError<CurrentUser | null>(
+    await fetch("/api/auth/me", { signal })
+  );
+}
+
+export async function login(username: string, password: string) {
+  return parseJsonOrError<CurrentUser>(
+    await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    })
+  );
+}
+
+export async function logout() {
+  await fetch("/api/auth/logout", { method: "POST" });
 }
 
 export async function fetchGroups(signal: AbortSignal) {
   return parseJsonOrError<GroupSummary[]>(
-    await fetch("/api/groups", { headers: adminHeaders(), signal })
+    await fetch("/api/groups", { signal })
   );
 }
 
 export async function fetchGroup(slug: string, signal: AbortSignal) {
   return parseJsonOrError<GroupDetail>(
-    await fetch(`/api/groups/${encodeURIComponent(slug)}`, { headers: adminHeaders(), signal })
+    await fetch(`/api/groups/${encodeURIComponent(slug)}`, {
+        signal,
+    })
   );
 }
 
-async function adminPost<T>(path: string, body?: FormData | string) {
-  const token = readAdminToken();
-  const headers = adminHeaders(token);
-  if (typeof body === "string") headers["Content-Type"] = "application/json";
-  const res = await fetch(`/api/admin/${path}`, { method: "POST", headers, body });
-  if (res.status === 401 && token === readAdminToken()) {
-    localStorage.removeItem(adminTokenKey);
-    window.dispatchEvent(new Event("admin-session-ended"));
-  }
+async function adminRequest<T>(
+  method: "GET" | "POST" | "PATCH" | "DELETE",
+  path: string,
+  body?: FormData | string
+) {
+  const headers: Record<string, string> =
+    typeof body === "string" ? { "Content-Type": "application/json" } : {};
+  const res = await fetch(`/api/admin/${path}`, { method, headers, body });
+  notifyIfSessionEnded(res);
+  if (res.status === 204) return undefined as T;
   return parseJsonOrError<T>(res);
 }
 
 export function createGroup(data: FormData) {
-  return adminPost<GroupSummary>("groups", JSON.stringify({
-    name: data.get("name"), slug: data.get("slug"), description: data.get("description"),
-    is_public: data.has("is_public"),
-  }));
+  const rawLangs = data.getAll("allowed_languages").map(String).filter(Boolean);
+  return adminRequest<GroupSummary>(
+    "POST",
+    "groups",
+    JSON.stringify({
+      name: data.get("name"),
+      slug: data.get("slug"),
+      description: data.get("description"),
+      is_public: data.has("is_public"),
+      allowed_languages: rawLangs.length > 0 ? rawLangs : undefined,
+    })
+  );
+}
+
+export function updateGroup(groupId: number, payload: UpdateGroupPayload) {
+  return adminRequest<GroupSummary>(
+    "PATCH",
+    `groups/${groupId}`,
+    JSON.stringify(payload)
+  );
+}
+
+export function deleteGroup(groupId: number) {
+  return adminRequest<{ deleted: boolean }>("DELETE", `groups/${groupId}`);
 }
 
 export function uploadProblem(groupId: number, data: FormData) {
-  return adminPost<GroupProblem>(`groups/${groupId}/problems`, data);
+  return adminRequest<GroupProblem>(
+    "POST",
+    `groups/${groupId}/problems`,
+    data
+  );
+}
+
+export function attachProblemToGroup(
+  groupId: number,
+  payload: {
+    problem_id: number;
+    category_id?: number;
+    due_date?: string | null;
+    display_order?: number;
+  }
+) {
+  return adminRequest<GroupProblem>(
+    "POST",
+    `groups/${groupId}/attach-problem`,
+    JSON.stringify(payload)
+  );
+}
+
+export function detachProblemFromGroup(groupId: number, problemId: number) {
+  return adminRequest<{ detached: boolean; problem_id: number }>(
+    "DELETE",
+    `groups/${groupId}/problems/${problemId}`
+  );
+}
+
+export function bulkUpdateGroupTasks(
+  groupId: number,
+  action: BulkGroupTasksAction
+) {
+  return adminRequest<Record<string, unknown>>(
+    "POST",
+    `groups/${groupId}/tasks/bulk`,
+    JSON.stringify(action)
+  );
+}
+
+export function updateProblem(
+  problemId: number,
+  payload: UpdateProblemPayload
+) {
+  return adminRequest<ProblemSummary>(
+    "PATCH",
+    `problems/${problemId}`,
+    JSON.stringify(payload)
+  );
+}
+
+export function deleteProblemPermanently(problemId: number) {
+  return adminRequest<{ deleted: boolean; id: number }>(
+    "DELETE",
+    `problems/${problemId}`
+  );
 }
 
 export function rejudgeProblem(problemId: number) {
-  return adminPost<{ rejudged_count: number }>(`problems/${problemId}/rejudge`);
+  return adminRequest<{ rejudged_count: number }>(
+    "POST",
+    `problems/${problemId}/rejudge`
+  );
 }
 
 export function createGroupTaskCategory(groupId: number, name: string) {
-  return adminPost<GroupTaskCategory>(`groups/${groupId}/categories`, JSON.stringify({ name }));
+  return adminRequest<GroupTaskCategory>(
+    "POST",
+    `groups/${groupId}/categories`,
+    JSON.stringify({ name })
+  );
 }
 
-export function updateGroupTask(groupId: number, problemId: number, organization: GroupTaskOrganization) {
-  return adminPost<GroupTaskOrganization>(
-    `groups/${groupId}/problems/${problemId}/organization`, JSON.stringify(organization)
+export function reorderGroupTaskCategories(
+  groupId: number,
+  orderedCategoryIds: number[]
+) {
+  return adminRequest<GroupTaskCategory[]>(
+    "POST",
+    `groups/${groupId}/categories/reorder`,
+    JSON.stringify({ ordered_category_ids: orderedCategoryIds })
   );
+}
+
+export function renameGroupTaskCategory(
+  groupId: number,
+  categoryId: number,
+  name: string
+) {
+  return adminRequest<GroupTaskCategory>(
+    "PATCH",
+    `groups/${groupId}/categories/${categoryId}`,
+    JSON.stringify({ name })
+  );
+}
+
+export function deleteGroupTaskCategory(
+  groupId: number,
+  categoryId: number,
+  options?: { removeTasks?: boolean; targetCategoryId?: number }
+) {
+  const params = new URLSearchParams();
+  if (options?.removeTasks) {
+    params.set("remove_tasks", "true");
+  }
+  if (options?.targetCategoryId !== undefined) {
+    params.set("target_category_id", String(options.targetCategoryId));
+  }
+  const qs = params.toString();
+  return adminRequest<DeleteGroupTaskCategoryResponse>(
+    "DELETE",
+    `groups/${groupId}/categories/${categoryId}${qs ? `?${qs}` : ""}`
+  );
+}
+
+export function updateGroupTask(
+  groupId: number,
+  problemId: number,
+  organization: GroupTaskOrganization
+) {
+  return adminRequest<GroupTaskOrganization>(
+    "POST",
+    `groups/${groupId}/problems/${problemId}/organization`,
+    JSON.stringify(organization)
+  );
+}
+
+export function listUsers() {
+  return adminRequest<AdminUser[]>("GET", "users");
+}
+
+export function createUsers(usernames: string[], groupId?: number) {
+  return adminRequest<{
+    created: CreatedUserCredentials[];
+    skipped: string[];
+    added_to_group?: number;
+  }>("POST", "users", JSON.stringify({ usernames, group_id: groupId ?? null }));
+}
+
+export function listGroupMembers(groupId: number) {
+  return adminRequest<GroupMember[]>("GET", `groups/${groupId}/members`);
+}
+
+export function addGroupMembers(groupId: number, usernames: string[]) {
+  return adminRequest<{
+    added: string[];
+    already_members: string[];
+    unknown: string[];
+    members: GroupMember[];
+  }>("POST", `groups/${groupId}/members`, JSON.stringify({ usernames }));
+}
+
+export function removeGroupMember(groupId: number, userId: number) {
+  return adminRequest<void>("DELETE", `groups/${groupId}/members/${userId}`);
+}
+
+export function resetUserPassword(id: number) {
+  return adminRequest<CreatedUserCredentials>(
+    "POST",
+    `users/${id}/reset-password`
+  );
+}
+
+export function setUserInstructor(id: number, isInstructor: boolean) {
+  return adminRequest<AdminUser>(
+    "PATCH",
+    `users/${id}`,
+    JSON.stringify({ is_instructor: isInstructor })
+  );
+}
+
+export function deleteUser(id: number) {
+  return adminRequest<void>("DELETE", `users/${id}`);
+}
+
+export function fetchProblemTests(problemId: number) {
+  return adminRequest<ProblemTests>("GET", `problems/${problemId}/tests`);
+}
+
+export function createTest(problemId: number, data: FormData) {
+  return adminRequest<ProblemTests>("POST", `problems/${problemId}/tests`, data);
+}
+
+export function updateTest(problemId: number, testId: number, data: FormData) {
+  return adminRequest<ProblemTests>("PATCH", `problems/${problemId}/tests/${testId}`, data);
+}
+
+export function deleteTest(problemId: number, testId: number) {
+  return adminRequest<ProblemTests>("DELETE", `problems/${problemId}/tests/${testId}`);
+}
+
+export function fetchTestContent(problemId: number, testId: number) {
+  return adminRequest<{ input: string | null; output: string | null }>(
+    "GET",
+    `problems/${problemId}/tests/${testId}/content`
+  );
+}
+
+export function testDownloadUrl(problemId: number, testId: number, kind: "in" | "out") {
+  return `/api/admin/problems/${problemId}/tests/${testId}/download/${kind}`;
+}
+
+export function createTestGroup(
+  problemId: number,
+  group: { number: number; name: string; points: number }
+) {
+  return adminRequest<ProblemTests>(
+    "POST",
+    `problems/${problemId}/groups`,
+    JSON.stringify(group)
+  );
+}
+
+export function updateTestGroup(
+  problemId: number,
+  groupId: number,
+  group: { name: string; points: number }
+) {
+  return adminRequest<ProblemTests>(
+    "PATCH",
+    `problems/${problemId}/groups/${groupId}`,
+    JSON.stringify(group)
+  );
+}
+
+export function deleteTestGroup(problemId: number, groupId: number) {
+  return adminRequest<ProblemTests>("DELETE", `problems/${problemId}/groups/${groupId}`);
 }

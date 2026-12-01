@@ -1,4 +1,4 @@
-# Uruchomienie PW Judge na własnym komputerze
+# Uruchomienie Sio3 na własnym komputerze
 
 Poniższy przykład dotyczy Ubuntu 22.04/24.04. Aplikacja, baza i kolejka działają na tym samym komputerze; nie potrzebujesz zewnętrznego serwera. Windows: użyj Linuksa w maszynie wirtualnej; macOS: użyj maszyny wirtualnej z Linuksem. Sam projekt używa linuksowego narzędzia `isolate` i cgroups, więc nie wystarczy uruchomić go natywnie w Windows lub macOS. W maszynie wirtualnej wykonuj wszystkie poniższe polecenia w Linuksie.
 
@@ -15,7 +15,7 @@ source "$HOME/.cargo/env"
 
 Zainstaluj Node.js w wersji 20 lub nowszej (wraz z npm) według instrukcji ze strony https://nodejs.org/. Sprawdź `node --version` i `npm --version`.
 
-Potrzebny jest także [isolate](https://github.com/ioi/isolate) z obsługą cgroups. Zainstaluj go i skonfiguruj zgodnie z instrukcją projektu dla swojej dystrybucji. PW Judge korzysta z `isolate --cg`, więc samo istnienie pliku wykonywalnego nie wystarczy: cgroups i uprawnienia muszą być prawidłowo skonfigurowane. Sprawdź ścieżkę poleceniem `command -v isolate`. Uruchom jako zwykły użytkownik poniższy test i usuń utworzony box:
+Potrzebny jest także [isolate](https://github.com/ioi/isolate) z obsługą cgroups. Zainstaluj go i skonfiguruj zgodnie z instrukcją projektu dla swojej dystrybucji. Sio3 korzysta z `isolate --cg`, więc samo istnienie pliku wykonywalnego nie wystarczy: cgroups i uprawnienia muszą być prawidłowo skonfigurowane. Sprawdź ścieżkę poleceniem `command -v isolate`. Uruchom jako zwykły użytkownik poniższy test i usuń utworzony box:
 
 ```bash
 isolate --cg --box-id=1 --init
@@ -54,7 +54,7 @@ cp .env.example .env
 nano .env
 ```
 
-Ustaw `DATABASE_URL="postgres://judge_user:TwojeHaslo@localhost/judge_db"`, wpisując to samo hasło. Ustaw `LISTEN_ADDR="127.0.0.1:3000"`, żeby aplikacja była dostępna tylko na tym komputerze. Ustaw `ISOLATE_BIN` na wynik `command -v isolate` oraz zmień `ADMIN_TOKEN` na własny długi, losowy sekret. Pozostałe wartości można zostawić bez zmian. Nie udostępniaj pliku `.env` ani tokenu.
+Ustaw `DATABASE_URL="postgres://judge_user:TwojeHaslo@localhost/judge_db"`, wpisując to samo hasło. Ustaw `LISTEN_ADDR="127.0.0.1:3000"`, żeby aplikacja była dostępna tylko na tym komputerze. Ustaw `ISOLATE_BIN` na wynik `command -v isolate`. `COOKIE_SECURE` zmień na `"true"` dopiero wtedy, gdy aplikacja będzie dostępna przez HTTPS. Pozostałe wartości można zostawić bez zmian. Nie udostępniaj pliku `.env`.
 
 ## 3. Zbuduj i uruchom
 
@@ -68,7 +68,15 @@ cd ..
 cargo run --release
 ```
 
-Pierwsza kompilacja może potrwać kilka minut i wymaga internetu. Aplikacja sama wykona migracje bazy i uruchomi proces sprawdzający. Otwórz **http://127.0.0.1:3000**. Pozostaw terminal otwarty; zatrzymasz aplikację przez Ctrl+C. Token administratora wpisz w interfejsie w miejscu dostępu administratora.
+Pierwsza kompilacja może potrwać kilka minut i wymaga internetu. Aplikacja sama wykona migracje bazy i uruchomi proces sprawdzający. Otwórz **http://127.0.0.1:3000**. Pozostaw terminal otwarty; zatrzymasz aplikację przez Ctrl+C.
+
+Przy pierwszym uruchomieniu utwórz konto administratora (w drugim terminalu, w katalogu projektu; polecenie zapyta o hasło, min. 10 znaków):
+
+```bash
+cargo run --release -- create-admin admin
+```
+
+Zaloguj się przyciskiem „Zaloguj” w prawym górnym rogu. Konta studentów zakładasz w menu wyboru grupy → „Użytkownicy…”: wklej listę loginów, a system wygeneruje hasła do przekazania (widoczne tylko raz; w razie potrzeby użyj „Nowe hasło”). Tym samym poleceniem `create-admin` ustawisz nowe hasło administratora, jeśli je zapomnisz.
 
 Przy kolejnych uruchomieniach upewnij się, że PostgreSQL i Redis działają, przejdź do katalogu projektu i wykonaj `cargo run --release`. Po zmianach frontendu ponownie wykonaj `npm run build` w katalogu `frontend`.
 

@@ -1,45 +1,66 @@
-import { useEffect, useState } from "react";
-import { Navigate, Route, Routes, useMatch, useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useState } from "react";
+import { Link, Navigate, Route, Routes, useMatch, useNavigate } from "react-router-dom";
 import { fetchGroups, fetchHealth } from "./api";
+import { GroupForm } from "./components/GroupForms";
 import { TopNavbar } from "./components/TopNavbar";
+import { solutionPath } from "./navigation";
 import { GroupRoute } from "./pages/GroupsPage";
 import { ProblemPage } from "./pages/ProblemPage";
-import { SubmissionPanel } from "./pages/SubmissionPanel";
-import { solutionPath } from "./navigation";
 import { SubmissionDetailPage } from "./pages/SubmissionDetailPage";
+import { SubmissionPanel } from "./pages/SubmissionPanel";
 import { SubmissionsListPage } from "./pages/SubmissionsListPage";
+import { UsersAdminPage } from "./pages/UsersAdminPage";
 import {
   applyAndSaveTheme,
   getInitialTheme,
+  setStorageUser,
   type ThemeMode,
 } from "./storage";
-import { GroupForm } from "./components/GroupForms";
-import type { GroupSummary, HealthResponse } from "./types";
+import type { CurrentUser, GroupSummary, HealthResponse } from "./types";
 
 export function App() {
-  const [admin, setAdmin] = useState(false);
+  const [user, setUser] = useState<CurrentUser | null>(null);
+  // Admin i ćwiczeniowiec widzą panel zarządzania; konta użytkowników tylko admin (trasa /users).
+  const admin = !!user && (user.is_admin || user.is_instructor);
+  const changeUser = useCallback((next: CurrentUser | null) => {
+    setStorageUser(next?.id ?? null);
+    setUser(next);
+  }, []);
   const navigate = useNavigate();
   const routeGroup = useMatch("/groups/:slug/*")?.params.slug;
   const [lastGroup, setLastGroup] = useState<string>();
+
   useEffect(() => {
     if (routeGroup) setLastGroup(routeGroup);
   }, [routeGroup]);
+
   const [groups, setGroups] = useState<GroupSummary[]>([]);
-  const [groupsStatus, setGroupsStatus] = useState("Ładowanie grup…");
+  const [groupsLoading, setGroupsLoading] = useState(true);
+  const [groupsStatus, setGroupsStatus] = useState("Ładowanie…");
   const [revision, setRevision] = useState(0);
+
   useEffect(() => {
     const ctrl = new AbortController();
     setGroups([]);
-    setGroupsStatus("Ładowanie grup…");
-    fetchGroups(ctrl.signal).then(items => {
-      if (ctrl.signal.aborted) return;
-      setGroups(items);
-      setGroupsStatus(items.length ? "" : "Brak dostępnych grup.");
-    }).catch(err => {
-      if (!ctrl.signal.aborted) setGroupsStatus(err.message);
-    });
+    setGroupsLoading(true);
+    setGroupsStatus("Ładowanie…");
+    fetchGroups(ctrl.signal)
+      .then((items) => {
+        if (ctrl.signal.aborted) return;
+        setGroups(items);
+        setGroupsLoading(false);
+        setGroupsStatus(items.length ? "" : "Brak dostępnych grup.");
+      })
+      .catch((err) => {
+        if (!ctrl.signal.aborted) {
+          setGroupsLoading(false);
+          setGroupsStatus(err.message);
+        }
+      });
     return () => ctrl.abort();
-  }, [admin, revision]);
+    // Zależność od konta, nie tylko od roli: student po zalogowaniu widzi też swoje prywatne grupy.
+  }, [user?.id, revision]);
+
   const [theme, setTheme] = useState<ThemeMode>(() => getInitialTheme());
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState(false);
@@ -75,52 +96,249 @@ export function App() {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   };
 
-  const activeGroup = routeGroup
-    ?? groups.find(group => group.slug === lastGroup)?.slug
-    ?? groups[0]?.slug;
-  const tasksPath = activeGroup ? `/groups/${encodeURIComponent(activeGroup)}` : undefined;
+  const activeGroup =
+    routeGroup ??
+    groups.find((group) => group.slug === lastGroup)?.slug ??
+    groups[0]?.slug;
+  const activeGroupObj = groups.find((group) => group.slug === activeGroup);
+  const tasksPath = activeGroup
+    ? `/groups/${encodeURIComponent(activeGroup)}`
+    : undefined;
   const submitPath = solutionPath(activeGroup);
-  const tasksLanding = tasksPath
-    ? <Navigate replace to={tasksPath} />
-    : <p className="mx-auto max-w-6xl p-6" role="status">{groupsStatus}</p>;
+  const submissionsPath = activeGroup
+    ? `/groups/${encodeURIComponent(activeGroup)}/submissions`
+    : "/submissions";
+
+  const tasksLanding = tasksPath ? (
+    <Navigate replace to={tasksPath} />
+  ) : (
+    <div className="mx-auto w-full max-w-6xl px-4 py-12 sm:px-6" role="status">
+      <p className="text-sm text-ink-muted">{groupsStatus}</p>
+      {admin && groupsStatus === "Brak dostępnych grup." && (
+        <Link to="/new-group" className="btn-primary mt-4">
+          Utwórz pierwszą grupę
+        </Link>
+      )}
+    </div>
+  );
 
   return (
-    <div className="min-h-screen flex flex-col bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
+    <div className="min-h-dvh flex flex-col bg-canvas text-ink">
       <TopNavbar
         admin={admin}
-        onAdminChange={setAdmin}
+        user={user}
+        onUserChange={changeUser}
         groups={groups}
         tasksPath={tasksPath}
         submitPath={submitPath}
+        submissionsPath={submissionsPath}
         health={health}
         healthError={healthError}
         theme={theme}
         onToggleTheme={toggleTheme}
       />
 
-      <main className="flex-1">
-        <Routes key={String(admin)}>
+      <main className="flex-1 flex flex-col">
+        <Routes key={user ? user.id : "anon"}>
           <Route path="/" element={tasksLanding} />
-          {admin && <Route path="/new-group" element={<section className="mx-auto max-w-3xl space-y-4 p-6">
-            <h1 className="text-2xl font-bold">Nowa grupa</h1>
-            <GroupForm kind="group" onCreated={slug => {
-              setRevision(value => value + 1);
-              navigate(`/groups/${encodeURIComponent(slug)}`);
-            }} />
-          </section>} />}
-          <Route path="/groups/:slug" element={<GroupRoute admin={admin} theme={theme} />} />
-          <Route path="/groups/:slug/problems/:id" element={<GroupRoute admin={admin} theme={theme} />} />
-          <Route path="/groups/:slug/submit" element={<GroupRoute admin={admin} theme={theme} submit />} />
-          <Route path="/groups/:slug/problems/:id/submit" element={<GroupRoute admin={admin} theme={theme} submit />} />
-          <Route path="/submit" element={tasksPath ? <Navigate replace to={submitPath} /> : tasksLanding} />
-          <Route path="/problems" element={tasksLanding} />
+          {user?.is_admin && (
+            <Route
+              path="/users"
+              element={<UsersAdminPage currentUserId={user.id} />}
+            />
+          )}
+          {admin && (
+            <Route
+              path="/new-group"
+              element={
+                <section className="mx-auto w-full max-w-6xl space-y-5 px-4 py-8 sm:px-6">
+                  <div>
+                    <h1 className="text-xl font-semibold tracking-tight">
+                      Nowa grupa zajęciowa
+                    </h1>
+                  </div>
+                  <GroupForm
+                    kind="group"
+                    onCreated={(slug) => {
+                      setRevision((value) => value + 1);
+                      navigate(`/groups/${encodeURIComponent(slug)}`);
+                    }}
+                  />
+                </section>
+              }
+            />
+          )}
           <Route
-            path="/problems/:id"
-            element={<ProblemPage />}
+            path="/groups/:slug"
+            element={
+              <GroupRoute
+                admin={admin}
+                theme={theme}
+                onGroupsChanged={() => setRevision((v) => v + 1)}
+              />
+            }
           />
-          <Route path="/problems/:id/submit" element={<SubmissionPanel theme={theme} />} />
-          <Route path="/submissions" element={<SubmissionsListPage />} />
-          <Route path="/submissions/:id" element={<SubmissionDetailPage />} />
+          {admin && (
+            <>
+              <Route
+                path="/groups/:slug/members"
+                element={
+                  <GroupRoute
+                    admin={admin}
+                    theme={theme}
+                    tab="members"
+                    onGroupsChanged={() => setRevision((v) => v + 1)}
+                  />
+                }
+              />
+              <Route
+                path="/groups/:slug/new-problem"
+                element={
+                  <GroupRoute
+                    admin={admin}
+                    theme={theme}
+                    tab="new-problem"
+                    onGroupsChanged={() => setRevision((v) => v + 1)}
+                  />
+                }
+              />
+              <Route
+                path="/groups/:slug/problems/:id/edit"
+                element={
+                  <GroupRoute
+                    admin={admin}
+                    theme={theme}
+                    tab="edit"
+                    onGroupsChanged={() => setRevision((v) => v + 1)}
+                  />
+                }
+              />
+              <Route
+                path="/groups/:slug/problems/:id/tests"
+                element={
+                  <GroupRoute
+                    admin={admin}
+                    theme={theme}
+                    tab="tests"
+                    onGroupsChanged={() => setRevision((v) => v + 1)}
+                  />
+                }
+              />
+              <Route
+                path="/groups/:slug/settings"
+                element={
+                  <GroupRoute
+                    admin={admin}
+                    theme={theme}
+                    tab="settings"
+                    onGroupsChanged={() => setRevision((v) => v + 1)}
+                  />
+                }
+              />
+            </>
+          )}
+          <Route
+            path="/groups/:slug/problems/:id"
+            element={
+              <GroupRoute
+                admin={admin}
+                theme={theme}
+                onGroupsChanged={() => setRevision((v) => v + 1)}
+              />
+            }
+          />
+          <Route
+            path="/groups/:slug/submit"
+            element={
+              admin ? (
+                <Navigate replace to={tasksPath ?? "/"} />
+              ) : (
+                <GroupRoute
+                  admin={admin}
+                  theme={theme}
+                  tab="submit"
+                  onGroupsChanged={() => setRevision((v) => v + 1)}
+                />
+              )
+            }
+          />
+          <Route
+            path="/groups/:slug/problems/:id/submit"
+            element={
+              admin ? (
+                <Navigate replace to={tasksPath ?? "/"} />
+              ) : (
+                <GroupRoute
+                  admin={admin}
+                  theme={theme}
+                  tab="submit"
+                  onGroupsChanged={() => setRevision((v) => v + 1)}
+                />
+              )
+            }
+          />
+          <Route
+            path="/submit"
+            element={
+              admin ? (
+                <Navigate replace to={tasksPath ?? "/"} />
+              ) : tasksPath ? (
+                <Navigate replace to={submitPath} />
+              ) : (
+                tasksLanding
+              )
+            }
+          />
+          <Route path="/problems" element={tasksLanding} />
+          <Route path="/problems/:id" element={<ProblemPage admin={admin} />} />
+          <Route
+            path="/problems/:id/submit"
+            element={
+              admin ? (
+                <Navigate replace to={tasksPath ?? "/"} />
+              ) : (
+                <SubmissionPanel theme={theme} />
+              )
+            }
+          />
+          <Route
+            path="/groups/:slug/submissions"
+            element={
+              admin ? (
+                <Navigate replace to={tasksPath ?? "/"} />
+              ) : (
+                <SubmissionsListPage
+                  loggedIn={Boolean(user)}
+                  group={activeGroupObj}
+                  groupsLoading={groupsLoading}
+                />
+              )
+            }
+          />
+          <Route
+            path="/submissions"
+            element={
+              admin ? (
+                <Navigate replace to={tasksPath ?? "/"} />
+              ) : (
+                <SubmissionsListPage
+                  loggedIn={Boolean(user)}
+                  group={activeGroupObj}
+                  groupsLoading={groupsLoading}
+                />
+              )
+            }
+          />
+          <Route
+            path="/submissions/:id"
+            element={
+              admin ? (
+                <Navigate replace to={tasksPath ?? "/"} />
+              ) : (
+                <SubmissionDetailPage />
+              )
+            }
+          />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>

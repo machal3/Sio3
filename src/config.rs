@@ -14,7 +14,8 @@ pub struct Config {
     pub include_dir: PathBuf,
     pub frontend_dist_dir: PathBuf,
     pub worker_box_id: u32,
-    pub admin_token: Option<String>,
+    /// Flaga `Secure` ciasteczka sesji — włącz (`COOKIE_SECURE=true`), gdy serwer stoi za HTTPS.
+    pub cookie_secure: bool,
 
     // Twarde limity kompilacji g++/gcc wewnątrz isolate
     pub compile_time_limit_sec: f64,
@@ -65,10 +66,9 @@ impl Config {
             .parse::<u32>()
             .context("WORKER_BOX_ID musi być liczbą całkowitą nieujemną (np. 1)")?;
 
-        let admin_token = env::var("ADMIN_TOKEN")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let cookie_secure = env::var("COOKIE_SECURE")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false);
 
         Ok(Self {
             database_url,
@@ -80,7 +80,7 @@ impl Config {
             include_dir,
             frontend_dist_dir,
             worker_box_id,
-            admin_token,
+            cookie_secure,
             compile_time_limit_sec: 10.0,
             compile_wall_time_limit_sec: 15.0,
             compile_cg_mem_kb: 524_288, // 512 MiB

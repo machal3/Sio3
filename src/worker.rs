@@ -7,16 +7,19 @@ use tracing::{error, info, warn};
 
 use crate::config::Config;
 use crate::models::{
-    aggregate_test_outcomes, CompilationOutcome, EvalMode, ProblemLimits, SubmissionStatus,
-    TestCaseSpec, TestRunOutcome,
+    aggregate_test_outcomes, CompilationOutcome, EvalMode, Language, ProblemLimits,
+    SubmissionStatus, TestCaseSpec, TestRunOutcome,
 };
 use crate::queue::RedisQueue;
 use crate::sandbox;
+use crate::scoring;
 
+#[derive(sqlx::FromRow)]
 struct ClaimedSubmission {
     id: i64,
     problem_id: i32,
     source_code: String,
+    language: String,
 }
 
 /// Przywraca zgłoszenia przerwane w stanie `RUNNING` z powrotem do stanu `PENDING`.
@@ -169,18 +172,17 @@ async fn drain_pending_from_db(
 }
 
 async fn claim_and_judge_by_id(config: &Config, db: &PgPool, submission_id: i64) -> Result<()> {
-    let claimed = sqlx::query_as!(
-        ClaimedSubmission,
+    let claimed = sqlx::query_as::<_, ClaimedSubmission>(
         r#"
         UPDATE submissions
         SET status = $2
         WHERE id = $1 AND status = $3
-        RETURNING id, problem_id, source_code
+        RETURNING id, problem_id, source_code, language
         "#,
-        submission_id,
-        SubmissionStatus::Running.as_str(),
-        SubmissionStatus::Pending.as_str(),
     )
+    .bind(submission_id)
+    .bind(SubmissionStatus::Running.as_str())
+    .bind(SubmissionStatus::Pending.as_str())
     .fetch_optional(db)
     .await?;
 
@@ -202,8 +204,7 @@ async fn claim_and_judge_by_id(config: &Config, db: &PgPool, submission_id: i64)
 }
 
 async fn claim_next_pending_from_db(db: &PgPool) -> Result<Option<ClaimedSubmission>> {
-    let claimed = sqlx::query_as!(
-        ClaimedSubmission,
+    let claimed = sqlx::query_as::<_, ClaimedSubmission>(
         r#"
         UPDATE submissions
         SET status = $1
@@ -215,11 +216,11 @@ async fn claim_next_pending_from_db(db: &PgPool) -> Result<Option<ClaimedSubmiss
             FOR UPDATE SKIP LOCKED
             LIMIT 1
         )
-        RETURNING id, problem_id, source_code
+        RETURNING id, problem_id, source_code, language
         "#,
-        SubmissionStatus::Running.as_str(),
-        SubmissionStatus::Pending.as_str(),
     )
+    .bind(SubmissionStatus::Running.as_str())
+    .bind(SubmissionStatus::Pending.as_str())
     .fetch_optional(db)
     .await?;
 
@@ -254,13 +255,26 @@ async fn judge_claimed_submission(
         }
     };
 
+    let language = match eval_mode {
+        EvalMode::CUnit => Language::C17,
+        EvalMode::CppIo => match Language::from_db_str(&sub.language) {
+            Ok(l) => l,
+            Err(err) => {
+                mark_system_error(db, sub.id, &err.to_string()).await?;
+                return Ok(());
+            }
+        },
+    };
+
     let test_cases = sqlx::query_as!(
         TestCaseSpec,
         r#"
-        SELECT id, ordinal, name, input_path, expected_output_path, points
-        FROM test_cases
-        WHERE problem_id = $1
-        ORDER BY ordinal ASC
+        SELECT tc.id, tc.ordinal, tc.name, tc.input_path, tc.expected_output_path,
+               tg.points, tg.number AS group_number
+        FROM test_cases tc
+        JOIN test_groups tg ON tg.id = tc.group_id
+        WHERE tc.problem_id = $1
+        ORDER BY tc.ordinal ASC
         "#,
         sub.problem_id
     )
@@ -277,7 +291,13 @@ async fn judge_claimed_submission(
         return Ok(());
     }
 
-    let max_problem_score: i32 = test_cases.iter().map(|tc| tc.points).sum();
+    // Każda grupa liczy się raz (testy z tej samej grupy mają te same `points`).
+    let max_problem_score: i32 = test_cases
+        .iter()
+        .map(|tc| (tc.group_number, tc.points))
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .values()
+        .sum();
 
     // Jeśli zadanie korzysta z własnej sprawdzaczki `testlib.h`, przygotowujemy ją wewnątrz isolate (z cachem)
     let compiled_checker = match problem_row.checker_path.as_deref() {
@@ -312,6 +332,7 @@ async fn judge_claimed_submission(
         config,
         sub.id,
         eval_mode,
+        language,
         problem_row.harness_path.as_deref(),
         &sub.source_code,
     )
@@ -362,13 +383,19 @@ async fn judge_claimed_submission(
     };
 
     let mut outcomes: Vec<TestRunOutcome> = Vec::with_capacity(test_cases.len());
-    let mut earned_score: i32 = 0;
+    let mut scored: Vec<(i32, i32)> = Vec::with_capacity(test_cases.len());
+    // Grupy z niezaliczonym testem: ich pozostałe testy pomijamy (grupa i tak ma 0 pkt).
+    let mut failed_groups = std::collections::HashSet::new();
 
     for tc in &test_cases {
+        if failed_groups.contains(&tc.group_number) {
+            continue;
+        }
         match sandbox::run_single_test(
             config,
             sub.id,
             eval_mode,
+            language,
             &compiled_binary,
             compiled_checker.as_deref(),
             limits,
@@ -377,12 +404,11 @@ async fn judge_claimed_submission(
         .await
         {
             Ok(outcome) => {
-                let test_points = if outcome.status == SubmissionStatus::Ok {
-                    tc.points
-                } else {
-                    0
-                };
-                earned_score += test_points;
+                let test_points = scoring::test_points(outcome.status.as_str(), tc.points);
+                if outcome.status != SubmissionStatus::Ok {
+                    failed_groups.insert(tc.group_number);
+                }
+                scored.push((tc.group_number, test_points));
 
                 sqlx::query!(
                     r#"
@@ -396,16 +422,18 @@ async fn judge_claimed_submission(
                         memory_kb,
                         points,
                         max_points,
-                        diagnostic
+                        diagnostic,
+                        group_number
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                     ON CONFLICT (submission_id, test_case_id) DO UPDATE
                     SET status = EXCLUDED.status,
                         execution_time_ms = EXCLUDED.execution_time_ms,
                         memory_kb = EXCLUDED.memory_kb,
                         points = EXCLUDED.points,
                         max_points = EXCLUDED.max_points,
-                        diagnostic = EXCLUDED.diagnostic
+                        diagnostic = EXCLUDED.diagnostic,
+                        group_number = EXCLUDED.group_number
                     "#,
                     sub.id,
                     tc.id,
@@ -417,6 +445,7 @@ async fn judge_claimed_submission(
                     test_points,
                     tc.points,
                     outcome.diagnostic,
+                    tc.group_number,
                 )
                 .execute(db)
                 .await?;
@@ -456,13 +485,15 @@ async fn judge_claimed_submission(
                         memory_kb,
                         points,
                         max_points,
-                        diagnostic
+                        diagnostic,
+                        group_number
                     )
-                    VALUES ($1, $2, $3, $4, $5, NULL, NULL, 0, $6, NULL)
+                    VALUES ($1, $2, $3, $4, $5, NULL, NULL, 0, $6, NULL, $7)
                     ON CONFLICT (submission_id, test_case_id) DO UPDATE
                     SET status = EXCLUDED.status,
                         points = 0,
-                        max_points = EXCLUDED.max_points
+                        max_points = EXCLUDED.max_points,
+                        group_number = EXCLUDED.group_number
                     "#,
                     sub.id,
                     tc.id,
@@ -470,6 +501,7 @@ async fn judge_claimed_submission(
                     tc.name,
                     SubmissionStatus::SystemError.as_str(),
                     tc.points,
+                    tc.group_number,
                 )
                 .execute(db)
                 .await?;
@@ -486,6 +518,7 @@ async fn judge_claimed_submission(
     }
 
     let summary = aggregate_test_outcomes(&outcomes);
+    let earned_score = scoring::total_score(scored);
 
     sqlx::query!(
         r#"

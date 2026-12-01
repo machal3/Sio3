@@ -1,10 +1,14 @@
 mod admin;
 mod api;
+mod auth;
 mod config;
 mod db;
+mod group_members;
 mod models;
 mod queue;
 mod sandbox;
+mod test_admin;
+mod scoring;
 mod worker;
 
 use anyhow::{Context, Result};
@@ -31,6 +35,17 @@ async fn main() -> Result<()> {
 
     let config = Config::from_env()?;
 
+    let local_only = ["127.0.0.1:", "localhost:", "[::1]:"]
+        .iter()
+        .any(|prefix| config.listen_addr.starts_with(prefix));
+    if !local_only && !config.cookie_secure {
+        tracing::warn!(
+            addr = %config.listen_addr,
+            "Serwer nasłuchuje w sieci po HTTP, a COOKIE_SECURE=false — hasła i sesje idą jawnym tekstem. \
+             Wystaw aplikację przez HTTPS (reverse proxy), ustaw LISTEN_ADDR=127.0.0.1:3000 i COOKIE_SECURE=true."
+        );
+    }
+
     let pool = PgPoolOptions::new()
         .max_connections(10)
         .connect(&config.database_url)
@@ -38,6 +53,14 @@ async fn main() -> Result<()> {
         .context("Nie udało się połączyć z bazą PostgreSQL")?;
 
     db::init_and_migrate(&pool).await?;
+
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("create-admin") {
+        let username = args
+            .get(2)
+            .context("Użycie: pw-judge create-admin <login>")?;
+        return auth::create_admin_cli(&pool, username).await;
+    }
     worker::recover_interrupted_submissions(&pool).await?;
 
     let queue = RedisQueue::new(&config.redis_url, config.redis_queue_key.clone())?;
@@ -56,7 +79,7 @@ async fn main() -> Result<()> {
         queue,
         problems_dir: config.problems_dir.clone(),
         frontend_dist_dir: config.frontend_dist_dir.clone(),
-        admin_token: config.admin_token.clone(),
+        cookie_secure: config.cookie_secure,
     });
 
     let listener = TcpListener::bind(&config.listen_addr)

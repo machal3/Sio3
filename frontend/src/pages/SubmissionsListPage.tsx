@@ -1,41 +1,78 @@
 import { RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { submissionProblemPath } from "../navigation";
 import { fetchSubmissions } from "../api";
 import { VerdictBadge } from "../components/VerdictBadge";
-import { formatMemoryMb, recordSubmissionEvaluated } from "../storage";
-import type { SubmissionSummary } from "../types";
+import { getLanguageMeta } from "../languages";
+import { submissionProblemPath } from "../navigation";
+import { scoreBadgeMeta } from "../scoreBadge";
+import {
+  formatCompactTimestamp,
+  formatMemoryMb,
+  recordSubmissionEvaluated,
+} from "../storage";
+import type { GroupSummary, SubmissionSummary } from "../types";
 
-export function SubmissionsListPage() {
+export function SubmissionsListPage({
+  loggedIn = true,
+  group,
+  groupsLoading = false,
+}: {
+  loggedIn?: boolean;
+  group?: GroupSummary;
+  groupsLoading?: boolean;
+}) {
   const navigate = useNavigate();
   const [submissions, setSubmissions] = useState<SubmissionSummary[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(loggedIn);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadList = useCallback(async (silent = false) => {
-    if (!silent) setRefreshing(true);
-    try {
-      const items = await fetchSubmissions(undefined, 50);
-      setSubmissions(items);
-      for (const item of items) {
-        recordSubmissionEvaluated(item.problem_id, item.id, item.status);
+  const groupId = group?.id;
+
+  const loadList = useCallback(
+    async (silent = false) => {
+      if (!loggedIn) {
+        setSubmissions([]);
+        setLoading(false);
+        setRefreshing(false);
+        return;
       }
-      setError(null);
-    } catch (err: unknown) {
-      if (err instanceof Error) {
-        setError(err.message);
+      if (groupsLoading) {
+        setLoading(true);
+        return;
       }
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, []);
+      if (groupId === undefined) {
+        setSubmissions([]);
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
+      if (!silent) setRefreshing(true);
+      try {
+        const items = await fetchSubmissions(undefined, 50, undefined, groupId);
+        setSubmissions(items);
+        for (const item of items) {
+          recordSubmissionEvaluated(item.problem_id, item.id, item.status);
+        }
+        setError(null);
+      } catch (err: unknown) {
+        if (err instanceof Error) {
+          setError(err.message);
+        }
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [loggedIn, groupsLoading, groupId]
+  );
 
   useEffect(() => {
+    setSubmissions([]);
+    setLoading(loggedIn);
     void loadList(false);
-  }, [loadList]);
+  }, [loadList, loggedIn]);
 
   const hasActiveRun = submissions.some(
     (s) =>
@@ -51,105 +88,166 @@ export function SubmissionsListPage() {
   }, [hasActiveRun, loadList]);
 
   return (
-    <div className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 space-y-5">
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-zinc-900 dark:text-zinc-100">
-            Ostatnie zgłoszenia
+    <section className="mx-auto w-full max-w-6xl space-y-4 px-4 py-6 sm:px-6">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-ink">
+            Moje zgłoszenia
           </h1>
-          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-            Lista 50 najnowszych zgłoszeń w systemie{hasActiveRun ? " · automatyczne odświeżanie aktywne" : ""}.
-          </p>
+          {hasActiveRun && (
+            <span
+              title="Trwa ocenianie zgłoszeń"
+              className="inline-flex size-2 rounded-full bg-accent animate-pulse"
+            />
+          )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => void loadList(false)}
-          disabled={refreshing}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-60 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 cursor-pointer transition-colors"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-          <span>Odśwież</span>
-        </button>
-      </div>
+        {loggedIn && (
+          <button
+            type="button"
+            onClick={() => void loadList(false)}
+            disabled={refreshing}
+            className="btn-secondary !h-8 !px-2.5 !text-xs"
+          >
+            <RefreshCw
+              className={`size-3.5 text-ink-muted ${
+                refreshing ? "animate-spin" : ""
+              }`}
+            />
+            <span className="hidden sm:inline">Odśwież</span>
+          </button>
+        )}
+      </header>
 
       {error && (
-        <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-700 dark:text-red-300">
+        <div
+          role="alert"
+          className="rounded-md border border-red-700/30 bg-red-600/10 px-4 py-3 text-xs text-red-800 dark:border-red-400/30 dark:text-red-300"
+        >
           {error}
         </div>
       )}
 
-      <div className="overflow-hidden rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900/70">
+      <div className="sheet overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
-            <thead className="border-b border-zinc-200 bg-zinc-50 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
+            <thead className="border-b border-line bg-code-bg text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
               <tr>
-                <th className="px-4 py-3 w-28">ID zgłoszenia</th>
-                <th className="px-4 py-3">Zadanie</th>
-                <th className="px-4 py-3 w-40">Werdykt</th>
-                <th className="px-4 py-3 w-28 text-right">Czas</th>
-                <th className="px-4 py-3 w-28 text-right">Pamięć</th>
-                <th className="px-4 py-3 w-48 text-right">Data wysłania</th>
+                <th className="w-20 px-4 py-2.5">#</th>
+                <th className="px-4 py-2.5">Zadanie</th>
+                <th className="w-24 px-4 py-2.5">Język</th>
+                <th className="w-32 px-4 py-2.5">Status</th>
+                <th className="w-28 px-4 py-2.5 text-right">Punkty</th>
+                <th className="w-24 px-4 py-2.5 text-right">Czas</th>
+                <th className="w-28 px-4 py-2.5 text-right">Pamięć</th>
+                <th className="w-40 px-4 py-2.5 text-right">Wysłano</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-zinc-200/80 dark:divide-zinc-800/80">
+            <tbody className="divide-y divide-line tabular-nums">
               {loading ? (
                 <tr>
                   <td
-                    colSpan={6}
-                    className="px-4 py-8 text-center text-sm text-zinc-500 dark:text-zinc-400"
+                    colSpan={8}
+                    className="px-4 py-10 text-center text-sm text-ink-muted"
                   >
-                    Ładowanie historii zgłoszeń...
+                    Ładowanie…
+                  </td>
+                </tr>
+              ) : !loggedIn ? (
+                <tr>
+                  <td
+                    colSpan={8}
+                    className="px-4 py-10 text-center text-sm text-ink-muted"
+                  >
+                    Zaloguj się, aby zobaczyć swoje zgłoszenia.
+                  </td>
+                </tr>
+              ) : !group ? (
+                <tr>
+                  <td
+                    colSpan={8}
+                    className="px-4 py-10 text-center text-sm text-ink-muted"
+                  >
+                    Wybierz grupę, aby zobaczyć swoje zgłoszenia.
                   </td>
                 </tr>
               ) : submissions.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={6}
-                    className="px-4 py-8 text-center text-sm text-zinc-500 dark:text-zinc-400"
+                    colSpan={8}
+                    className="px-4 py-10 text-center text-sm text-ink-muted"
                   >
-                    Brak zgłoszeń w systemie.
+                    Brak zgłoszeń w tej grupie.
                   </td>
                 </tr>
               ) : (
                 submissions.map((sub) => {
                   const timeMs = sub.time_ms ?? sub.execution_time_ms;
+                  const scoreMeta = scoreBadgeMeta(sub.score, sub.max_score, {
+                    showMax: true,
+                  });
+
                   return (
                     <tr
                       key={sub.id}
+                      tabIndex={0}
                       onClick={() => navigate(`/submissions/${sub.id}`)}
-                      className="cursor-pointer hover:bg-zinc-50 dark:hover:bg-zinc-800/50 transition-colors"
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          navigate(`/submissions/${sub.id}`);
+                        }
+                      }}
+                      className="cursor-pointer transition-colors hover:bg-subtle/45 focus-visible:bg-subtle/60 focus-visible:outline-none"
                     >
-                      <td className="px-4 py-3 font-mono text-xs font-semibold text-sky-600 dark:text-sky-400">
+                      <td className="px-4 py-2.5 font-mono text-xs font-medium text-ink-soft">
                         #{sub.id}
                       </td>
 
-                      <td className="px-4 py-3">
+                      <td className="px-4 py-2.5">
                         <Link
                           to={submissionProblemPath(sub)}
                           onClick={(e) => e.stopPropagation()}
-                          className="font-medium text-zinc-900 hover:text-sky-600 dark:text-zinc-100 dark:hover:text-sky-400"
+                          className="font-medium text-ink transition-colors hover:text-accent"
                         >
-                          #{sub.problem_id} · {sub.problem_title}
+                          {sub.problem_title}
                         </Link>
                       </td>
 
-                      <td className="px-4 py-3">
+                      <td className="px-4 py-2.5 font-mono text-xs text-ink-soft">
+                        {getLanguageMeta(sub.language).shortLabel}
+                      </td>
+
+                      <td className="px-4 py-2.5">
                         <VerdictBadge status={sub.status} />
                       </td>
 
-                      <td className="px-4 py-3 text-right font-mono text-xs text-zinc-700 dark:text-zinc-300">
+                      <td className="px-4 py-2.5 text-right">
+                        <span
+                          title={scoreMeta.title}
+                          className={`inline-flex h-7 min-w-14 items-center justify-center rounded-md border px-2 font-mono text-xs font-semibold tabular-nums leading-none ${scoreMeta.classes}`}
+                        >
+                          {scoreMeta.label}
+                        </span>
+                      </td>
+
+                      <td className="px-4 py-2.5 text-right font-mono text-xs text-ink-soft">
                         {timeMs !== null && timeMs !== undefined
                           ? `${timeMs} ms`
                           : "—"}
                       </td>
 
-                      <td className="px-4 py-3 text-right font-mono text-xs text-zinc-700 dark:text-zinc-300">
+                      <td className="px-4 py-2.5 text-right font-mono text-xs text-ink-soft">
                         {formatMemoryMb(sub.memory_kb)}
                       </td>
 
-                      <td className="px-4 py-3 text-right font-mono text-xs text-zinc-500 dark:text-zinc-400">
-                        {new Date(sub.created_at).toLocaleString("pl-PL")}
+                      <td className="px-4 py-2.5 text-right font-mono text-xs text-ink-muted">
+                        <time
+                          dateTime={sub.created_at}
+                          title={new Date(sub.created_at).toLocaleString("pl-PL")}
+                        >
+                          {formatCompactTimestamp(sub.created_at)}
+                        </time>
                       </td>
                     </tr>
                   );
@@ -159,6 +257,6 @@ export function SubmissionsListPage() {
           </table>
         </div>
       </div>
-    </div>
+    </section>
   );
 }

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -12,11 +12,13 @@ use tokio::time::timeout;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::{error, info, warn};
 
-use crate::admin::{admin_routes, request_has_valid_admin_token};
+use crate::admin::admin_routes;
+use crate::auth::{auth_routes, is_admin, reject_cross_site, CurrentUser};
 use crate::models::{
-    CreateSubmissionRequest, CreateSubmissionResponse, GroupDetailDto, GroupProblemDto,
-    GroupSummaryDto, GroupTaskCategoryDto, ListSubmissionsQuery, ProblemDetailDto, ProblemSummaryDto,
-    ProblemTestCaseInfoDto, SubmissionDto, SubmissionStatus, SubmissionSummaryDto, TestResultDto,
+    resolve_effective_languages, CreateSubmissionRequest, CreateSubmissionResponse,
+    GroupDetailDto, GroupProblemDto, GroupSummaryDto, GroupTaskCategoryDto, Language,
+    ListSubmissionsQuery, ProblemDetailDto, ProblemSummaryDto, ProblemTestCaseInfoDto,
+    SubmissionDto, SubmissionStatus, SubmissionSummaryDto, TestGroupDto, TestResultDto,
 };
 use crate::queue::RedisQueue;
 use crate::sandbox::resolve_safe_problem_path;
@@ -32,7 +34,7 @@ pub struct AppState {
     pub queue: RedisQueue,
     pub problems_dir: PathBuf,
     pub frontend_dist_dir: PathBuf,
-    pub admin_token: Option<String>,
+    pub cookie_secure: bool,
 }
 
 pub type ApiError = (StatusCode, Json<Value>);
@@ -47,6 +49,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health_check))
         .route("/submit", post(create_submission))
         .fallback_service(spa_service)
+        .layer(axum::middleware::from_fn(reject_cross_site))
         .with_state(state)
 }
 
@@ -63,6 +66,7 @@ fn api_routes(state: AppState) -> Router<AppState> {
             get(list_submissions).post(create_submission),
         )
         .route("/submissions/:id", get(get_submission))
+        .nest("/auth", auth_routes())
         .nest("/admin", admin_routes(state))
         .fallback(|| async {
             (StatusCode::NOT_FOUND, Json(json!({"error": "Nieznana ścieżka API"})))
@@ -99,12 +103,11 @@ async fn health_check(State(state): State<AppState>) -> (StatusCode, Json<Value>
 
 async fn list_groups(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: Option<CurrentUser>,
 ) -> Result<Json<Vec<GroupSummaryDto>>, ApiError> {
-    let include_private = request_has_valid_admin_token(&headers, &state);
+    let include_private = is_admin(&user);
 
-    let groups = sqlx::query_as!(
-        GroupSummaryDto,
+    let groups = sqlx::query_as::<_, GroupSummaryDto>(
         r#"
         SELECT
             g.id,
@@ -112,16 +115,19 @@ async fn list_groups(
             g.name,
             g.description,
             g.is_public,
-            COUNT(gp.problem_id) AS "problem_count!",
-            g.created_at
+            g.allowed_languages,
+            COUNT(gp.problem_id) AS problem_count,
+            g.created_at,
+            g.owner_id
         FROM groups g
         LEFT JOIN group_problems gp ON gp.group_id = g.id
-        WHERE (g.is_public = TRUE OR $1 = TRUE)
+        WHERE ($1 OR can_view_group(g.id, $2))
         GROUP BY g.id
         ORDER BY g.id ASC
         "#,
-        include_private,
     )
+    .bind(include_private)
+    .bind(user.as_ref().map(|u| u.id))
     .fetch_all(&state.db)
     .await
     .map_err(|err| {
@@ -137,20 +143,33 @@ async fn list_groups(
 
 async fn get_group_by_slug(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: Option<CurrentUser>,
     Path(slug): Path<String>,
 ) -> Result<Json<GroupDetailDto>, ApiError> {
-    let include_private = request_has_valid_admin_token(&headers, &state);
+    let include_private = is_admin(&user);
 
-    let group = sqlx::query!(
+    #[derive(sqlx::FromRow)]
+    struct GroupRow {
+        id: i32,
+        slug: String,
+        name: String,
+        description: String,
+        is_public: bool,
+        allowed_languages: Vec<String>,
+        created_at: chrono::DateTime<chrono::Utc>,
+        owner_id: Option<i32>,
+    }
+
+    let group = sqlx::query_as::<_, GroupRow>(
         r#"
-        SELECT id, slug, name, description, is_public, created_at
+        SELECT id, slug, name, description, is_public, allowed_languages, created_at, owner_id
         FROM groups
-        WHERE slug = $1 AND (is_public = TRUE OR $2 = TRUE)
+        WHERE slug = $1 AND ($2 OR can_view_group(id, $3))
         "#,
-        slug,
-        include_private,
     )
+    .bind(&slug)
+    .bind(include_private)
+    .bind(user.as_ref().map(|u| u.id))
     .fetch_optional(&state.db)
     .await
     .map_err(|err| {
@@ -168,6 +187,8 @@ async fn get_group_by_slug(
         ));
     };
 
+    let viewer_id = user.as_ref().map(|u| u.id);
+
     let problems = sqlx::query_as::<_, GroupProblemDto>(
         r#"
         SELECT
@@ -179,10 +200,22 @@ async fn get_group_by_slug(
             p.time_limit_ms,
             p.memory_limit_kb,
             COUNT(tc.id) AS test_count,
-            COALESCE(SUM(tc.points), 0)::int4 AS max_points,
+            (SELECT COALESCE(SUM(tg.points), 0)::int4 FROM test_groups tg WHERE tg.problem_id = p.id) AS max_points,
             gp.display_order,
             gp.category_id,
-            gp.due_date
+            gp.due_date,
+            p.max_submissions_per_user,
+            p.allowed_languages,
+            COALESCE(
+                (SELECT COUNT(*) FROM submissions s WHERE s.problem_id = p.id AND $2::int4 IS NOT NULL AND s.user_id = $2),
+                0
+            )::int8 AS user_submission_count,
+            COALESCE(
+                (SELECT BOOL_OR(s.status = 'OK') FROM submissions s WHERE s.problem_id = p.id AND $2::int4 IS NOT NULL AND s.user_id = $2),
+                FALSE
+            ) AS user_solved,
+            (SELECT s.status FROM submissions s WHERE s.problem_id = p.id AND $2::int4 IS NOT NULL AND s.user_id = $2 ORDER BY s.id DESC LIMIT 1) AS user_last_status,
+            (SELECT MAX(s.score) FROM submissions s WHERE s.problem_id = p.id AND $2::int4 IS NOT NULL AND s.user_id = $2 AND s.score IS NOT NULL) AS user_best_score
         FROM group_problems gp
         JOIN problems p ON p.id = gp.problem_id
         LEFT JOIN test_cases tc ON tc.problem_id = p.id
@@ -192,6 +225,7 @@ async fn get_group_by_slug(
         "#,
     )
     .bind(g.id)
+    .bind(viewer_id)
     .fetch_all(&state.db)
     .await
     .map_err(|err| {
@@ -203,7 +237,7 @@ async fn get_group_by_slug(
     })?;
 
     let categories = sqlx::query_as::<_, GroupTaskCategoryDto>(
-        "SELECT id, name FROM group_task_categories WHERE group_id = $1 ORDER BY lower(name), id",
+        "SELECT id, name, display_order FROM group_task_categories WHERE group_id = $1 ORDER BY display_order ASC, id ASC",
     )
     .bind(g.id)
     .fetch_all(&state.db)
@@ -219,7 +253,11 @@ async fn get_group_by_slug(
         name: g.name,
         description: g.description,
         is_public: g.is_public,
+        allowed_languages: g.allowed_languages,
         created_at: g.created_at,
+        can_manage: user
+            .as_ref()
+            .is_some_and(|u| u.is_admin || (u.is_instructor && g.owner_id == Some(u.id))),
         problems,
         categories,
     }))
@@ -227,30 +265,36 @@ async fn get_group_by_slug(
 
 async fn list_problems(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: Option<CurrentUser>,
 ) -> Result<Json<Vec<ProblemSummaryDto>>, ApiError> {
-    let include_private = request_has_valid_admin_token(&headers, &state);
-    let problems = sqlx::query_as!(
-        ProblemSummaryDto,
+    let include_private = is_admin(&user);
+    // Ćwiczeniowiec widzi tu swoją bazę zadań: własne zadania i publiczną bazę (`is_shared`).
+    let instructor = !include_private && user.as_ref().is_some_and(|u| u.is_instructor);
+    let problems = sqlx::query_as::<_, ProblemSummaryDto>(
         r#"
         SELECT
             p.id,
             p.slug,
             p.title,
             p.eval_mode,
-            (p.checker_path IS NOT NULL) AS "has_custom_checker!",
+            (p.checker_path IS NOT NULL) AS has_custom_checker,
             p.time_limit_ms,
             p.memory_limit_kb,
-            COUNT(tc.id) AS "test_count!",
-            COALESCE(SUM(tc.points), 0)::int4 AS "max_points!"
+            COUNT(tc.id) AS test_count,
+            (SELECT COALESCE(SUM(tg.points), 0)::int4 FROM test_groups tg WHERE tg.problem_id = p.id) AS max_points
         FROM problems p
         LEFT JOIN test_cases tc ON tc.problem_id = p.id
-        WHERE $1 OR p.id IN (SELECT id FROM public_problem_ids)
+        WHERE CASE
+            WHEN $3 THEN p.owner_id = $2 OR p.is_shared
+            ELSE $1 OR p.id IN (SELECT id FROM visible_problem_ids($2))
+        END
         GROUP BY p.id
         ORDER BY p.id ASC
         "#,
-        include_private
     )
+    .bind(include_private)
+    .bind(user.as_ref().map(|u| u.id))
+    .bind(instructor)
     .fetch_all(&state.db)
     .await
     .map_err(|err| {
@@ -266,10 +310,28 @@ async fn list_problems(
 
 async fn get_problem(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: Option<CurrentUser>,
     Path(id): Path<i32>,
 ) -> Result<Json<ProblemDetailDto>, ApiError> {
-    let problem = sqlx::query!(
+    #[derive(sqlx::FromRow)]
+    struct ProblemRow {
+        id: i32,
+        slug: String,
+        title: String,
+        statement: String,
+        eval_mode: String,
+        has_custom_checker: bool,
+        starter_code: String,
+        time_limit_ms: i32,
+        memory_limit_kb: i32,
+        max_submissions_per_user: Option<i32>,
+        allowed_languages: Option<Vec<String>>,
+        my_submissions: i64,
+        owner_id: Option<i32>,
+        is_shared: bool,
+    }
+
+    let problem = sqlx::query_as::<_, ProblemRow>(
         r#"
         SELECT
             id,
@@ -277,16 +339,22 @@ async fn get_problem(
             title,
             statement,
             eval_mode,
-            (checker_path IS NOT NULL) AS "has_custom_checker!",
+            (checker_path IS NOT NULL) AS has_custom_checker,
             starter_code,
             time_limit_ms,
-            memory_limit_kb
+            memory_limit_kb,
+            max_submissions_per_user,
+            allowed_languages,
+            (SELECT COUNT(*) FROM submissions s WHERE s.problem_id = problems.id AND s.user_id = $3) AS my_submissions,
+            owner_id,
+            is_shared
         FROM problems
-        WHERE id = $1 AND ($2 OR id IN (SELECT id FROM public_problem_ids))
+        WHERE id = $1 AND ($2 OR id IN (SELECT id FROM visible_problem_ids($3)))
         "#,
-        id,
-        request_has_valid_admin_token(&headers, &state)
     )
+    .bind(id)
+    .bind(is_admin(&user))
+    .bind(user.as_ref().map(|u| u.id))
     .fetch_optional(&state.db)
     .await
     .map_err(|err| {
@@ -306,10 +374,12 @@ async fn get_problem(
 
     let rows = sqlx::query!(
         r#"
-        SELECT id, ordinal, name, points, is_sample, input_path, expected_output_path
-        FROM test_cases
-        WHERE problem_id = $1
-        ORDER BY ordinal ASC
+        SELECT tc.id, tc.ordinal, tc.name, tg.number AS group_number, tc.is_sample,
+               tc.input_path, tc.expected_output_path
+        FROM test_cases tc
+        JOIN test_groups tg ON tg.id = tc.group_id
+        WHERE tc.problem_id = $1
+        ORDER BY tc.ordinal ASC
         "#,
         id
     )
@@ -323,10 +393,29 @@ async fn get_problem(
         )
     })?;
 
-    let mut max_points: i32 = 0;
+    let groups = sqlx::query_as::<_, TestGroupDto>(
+        r#"
+        SELECT tg.id, tg.number, tg.name, tg.points,
+               (SELECT COUNT(*) FROM test_cases tc WHERE tc.group_id = tg.id) AS test_count
+        FROM test_groups tg
+        WHERE tg.problem_id = $1
+        ORDER BY tg.number ASC
+        "#,
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|err| {
+        error!(problem_id = id, error = %err, "Błąd odczytu grup testów zadania");
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Błąd odczytu grup testów zadania",
+        )
+    })?;
+    let max_points: i32 = groups.iter().map(|g| g.points).sum();
+
     let mut test_cases = Vec::with_capacity(rows.len());
     for tc in rows {
-        max_points += tc.points;
         // Dla zadań I/O (`cpp_io`) dołączamy podgląd wejścia/wyjścia wyłącznie na testach przykładowych.
         let (sample_input, sample_output) = if tc.is_sample && p.eval_mode == "cpp_io" {
             (
@@ -342,7 +431,7 @@ async fn get_problem(
             ordinal: tc.ordinal,
             test_order: tc.ordinal,
             name: tc.name,
-            points: tc.points,
+            group_number: tc.group_number,
             is_sample: tc.is_sample,
             sample_input,
             sample_output,
@@ -363,6 +452,12 @@ async fn get_problem(
         time_limit_ms: p.time_limit_ms,
         memory_limit_kb: p.memory_limit_kb,
         max_points,
+        max_submissions_per_user: p.max_submissions_per_user,
+        allowed_languages: p.allowed_languages,
+        my_submissions: p.my_submissions,
+        owner_id: p.owner_id,
+        is_shared: p.is_shared,
+        groups,
         test_cases,
     }))
 }
@@ -380,22 +475,24 @@ async fn read_sample_preview(problems_dir: &std::path::Path, rel_path: &str) -> 
 
 async fn list_submissions(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: Option<CurrentUser>,
     Query(query): Query<ListSubmissionsQuery>,
 ) -> Result<Json<Vec<SubmissionSummaryDto>>, ApiError> {
     let limit = query.limit.unwrap_or(50).clamp(1, 50);
-    let include_private = request_has_valid_admin_token(&headers, &state);
+    let Some(viewer) = user else {
+        return Ok(Json(Vec::new()));
+    };
 
-    let items = sqlx::query_as!(
-        SubmissionSummaryDto,
+    let items = sqlx::query_as::<_, SubmissionSummaryDto>(
         r#"
         SELECT
             s.id,
             s.problem_id,
             p.title AS problem_title,
             s.group_id,
-            g.slug AS "group_slug?",
-            g.name AS "group_name?",
+            g.slug AS group_slug,
+            g.name AS group_name,
+            s.language,
             s.status,
             s.execution_time_ms,
             s.execution_time_ms AS time_ms,
@@ -408,16 +505,16 @@ async fn list_submissions(
         LEFT JOIN groups g ON g.id = s.group_id
         WHERE ($1::int4 IS NULL OR s.problem_id = $1)
           AND ($2::int4 IS NULL OR s.group_id = $2)
-          AND (g.id IS NULL OR g.is_public = TRUE OR $3 = TRUE)
-          AND ($3 OR p.id IN (SELECT id FROM public_problem_ids))
+          -- Własne zgłoszenia są zawsze widoczne, także po usunięciu z grupy lub ukryciu zadania.
+          AND s.user_id = $4
         ORDER BY s.id DESC
-        LIMIT $4
+        LIMIT $3
         "#,
-        query.problem_id,
-        query.group_id,
-        include_private,
-        limit,
     )
+    .bind(query.problem_id)
+    .bind(query.group_id)
+    .bind(limit)
+    .bind(viewer.id)
     .fetch_all(&state.db)
     .await
     .map_err(|err| {
@@ -433,9 +530,16 @@ async fn list_submissions(
 
 async fn create_submission(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: Option<CurrentUser>,
     Json(payload): Json<CreateSubmissionRequest>,
 ) -> Result<(StatusCode, Json<CreateSubmissionResponse>), ApiError> {
+    let Some(author) = user.clone() else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "Zaloguj się, aby wysłać rozwiązanie",
+        ));
+    };
+
     if payload.problem_id <= 0 {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -464,12 +568,23 @@ async fn create_submission(
         ));
     }
 
-    let problem_exists = sqlx::query_scalar!(
-        r#"SELECT EXISTS(SELECT 1 FROM problems WHERE id = $1 AND ($2 OR id IN (SELECT id FROM public_problem_ids))) AS "exists!""#,
-        payload.problem_id,
-        request_has_valid_admin_token(&headers, &state)
+    #[derive(sqlx::FromRow)]
+    struct ProblemLangRow {
+        eval_mode: String,
+        allowed_languages: Option<Vec<String>>,
+    }
+
+    let problem_row = sqlx::query_as::<_, ProblemLangRow>(
+        r#"
+        SELECT eval_mode, allowed_languages
+        FROM problems
+        WHERE id = $1 AND ($2 OR id IN (SELECT id FROM visible_problem_ids($3)))
+        "#,
     )
-    .fetch_one(&state.db)
+    .bind(payload.problem_id)
+    .bind(is_admin(&user))
+    .bind(author.id)
+    .fetch_optional(&state.db)
     .await
     .map_err(|err| {
         error!(error = %err, "Błąd sprawdzania istnienia zadania w PostgreSQL");
@@ -479,31 +594,31 @@ async fn create_submission(
         )
     })?;
 
-    if !problem_exists {
+    let Some(problem_row) = problem_row else {
         return Err(api_error(
             StatusCode::NOT_FOUND,
             "Zadanie o podanym `problem_id` nie istnieje",
         ));
-    }
+    };
 
+    let mut group_languages: Option<Vec<String>> = None;
     if let Some(gid) = payload.group_id {
-        let include_private = request_has_valid_admin_token(&headers, &state);
-        let group_ok = sqlx::query_scalar!(
+        let include_private = is_admin(&user);
+        let group_langs = sqlx::query_scalar::<_, Vec<String>>(
             r#"
-            SELECT EXISTS(
-                SELECT 1
-                FROM groups g
-                JOIN group_problems gp ON gp.group_id = g.id
-                WHERE g.id = $1
-                  AND gp.problem_id = $2
-                  AND (g.is_public = TRUE OR $3 = TRUE)
-            ) AS "exists!"
+            SELECT g.allowed_languages
+            FROM groups g
+            JOIN group_problems gp ON gp.group_id = g.id
+            WHERE g.id = $1
+              AND gp.problem_id = $2
+              AND ($3 OR can_view_group(g.id, $4))
             "#,
-            gid,
-            payload.problem_id,
-            include_private,
         )
-        .fetch_one(&state.db)
+        .bind(gid)
+        .bind(payload.problem_id)
+        .bind(include_private)
+        .bind(author.id)
+        .fetch_optional(&state.db)
         .await
         .map_err(|err| {
             error!(error = %err, "Błąd weryfikacji grupy zgłoszenia");
@@ -513,34 +628,113 @@ async fn create_submission(
             )
         })?;
 
-        if !group_ok {
+        let Some(langs) = group_langs else {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
                 "Podana grupa nie istnieje lub nie zawiera wskazanego zadania",
             ));
-        }
+        };
+        group_languages = Some(langs);
     }
 
-    let record = sqlx::query!(
-        r#"
-        INSERT INTO submissions (problem_id, group_id, source_code, status)
-        VALUES ($1, $2, $3, $4)
-        RETURNING id, status, group_id
-        "#,
-        payload.problem_id,
-        payload.group_id,
-        payload.source_code,
-        SubmissionStatus::Pending.as_str(),
-    )
-    .fetch_one(&state.db)
-    .await
-    .map_err(|err| {
+    let effective_languages = resolve_effective_languages(
+        &problem_row.eval_mode,
+        problem_row.allowed_languages.as_deref(),
+        group_languages.as_deref(),
+    );
+
+    let chosen_language = match payload
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let parsed = Language::from_db_str(raw)
+                .map_err(|err| api_error(StatusCode::BAD_REQUEST, &err.to_string()))?;
+            let key = parsed.as_str().to_string();
+            if !effective_languages.contains(&key) {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "Wybrany język nie jest dozwolony dla tego zadania",
+                ));
+            }
+            key
+        }
+        None => effective_languages
+            .first()
+            .cloned()
+            .unwrap_or_else(|| Language::Cpp20.as_str().to_string()),
+    };
+
+    let save_error = |err: sqlx::Error| {
         error!(error = %err, "Błąd zapisu nowego zgłoszenia w PostgreSQL");
         api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Nie udało się zapisać zgłoszenia w bazie danych",
         )
-    })?;
+    };
+
+    // Blokada doradcza (użytkownik, zadanie) do końca transakcji: równoległe kliknięcia
+    // nie przekroczą limitu, bo liczenie i zapis są wykonywane po kolei.
+    let mut tx = state.db.begin().await.map_err(save_error)?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(author.id)
+        .bind(payload.problem_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(save_error)?;
+
+    if !author.is_admin {
+        let limit: Option<i32> =
+            sqlx::query_scalar("SELECT max_submissions_per_user FROM problems WHERE id = $1")
+                .bind(payload.problem_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(save_error)?;
+        if let Some(limit) = limit {
+            let used: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM submissions WHERE problem_id = $1 AND user_id = $2",
+            )
+            .bind(payload.problem_id)
+            .bind(author.id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(save_error)?;
+            if used >= i64::from(limit) {
+                return Err(api_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &format!("Wykorzystano limit {limit} zgłoszeń do tego zadania"),
+                ));
+            }
+        }
+    }
+
+    #[derive(sqlx::FromRow)]
+    struct CreatedSubmissionRow {
+        id: i64,
+        status: String,
+        language: String,
+        group_id: Option<i32>,
+    }
+
+    let record = sqlx::query_as::<_, CreatedSubmissionRow>(
+        r#"
+        INSERT INTO submissions (problem_id, group_id, source_code, status, user_id, language)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        RETURNING id, status, language, group_id
+        "#,
+    )
+    .bind(payload.problem_id)
+    .bind(payload.group_id)
+    .bind(&payload.source_code)
+    .bind(SubmissionStatus::Pending.as_str())
+    .bind(author.id)
+    .bind(&chosen_language)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(save_error)?;
+    tx.commit().await.map_err(save_error)?;
 
     if let Err(err) = state.queue.enqueue(record.id).await {
         warn!(
@@ -553,6 +747,7 @@ async fn create_submission(
             submission_id = record.id,
             problem_id = payload.problem_id,
             group_id = ?record.group_id,
+            language = %record.language,
             "Przyjęto i zakolejkowano nowe zgłoszenie"
         );
     }
@@ -562,6 +757,7 @@ async fn create_submission(
         Json(CreateSubmissionResponse {
             id: record.id,
             status: record.status,
+            language: record.language,
             group_id: record.group_id,
         }),
     ))
@@ -569,10 +765,40 @@ async fn create_submission(
 
 async fn get_submission(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: Option<CurrentUser>,
     Path(id): Path<i64>,
 ) -> Result<Json<SubmissionDto>, ApiError> {
-    let submission = sqlx::query!(
+    let Some(viewer) = user else {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "Nie znaleziono zgłoszenia o podanym ID",
+        ));
+    };
+
+    #[derive(sqlx::FromRow)]
+    struct SubmissionRow {
+        id: i64,
+        problem_id: i32,
+        problem_title: String,
+        problem_slug: String,
+        problem_eval_mode: String,
+        problem_time_limit_ms: i32,
+        problem_memory_limit_kb: i32,
+        group_id: Option<i32>,
+        group_slug: Option<String>,
+        group_name: Option<String>,
+        language: String,
+        source_code: String,
+        status: String,
+        execution_time_ms: Option<i32>,
+        memory_kb: Option<i32>,
+        score: Option<i32>,
+        max_score: Option<i32>,
+        compiler_output: Option<String>,
+        created_at: chrono::DateTime<chrono::Utc>,
+    }
+
+    let submission = sqlx::query_as::<_, SubmissionRow>(
         r#"
         SELECT
             s.id,
@@ -583,8 +809,9 @@ async fn get_submission(
             p.time_limit_ms AS problem_time_limit_ms,
             p.memory_limit_kb AS problem_memory_limit_kb,
             s.group_id,
-            g.slug AS "group_slug?",
-            g.name AS "group_name?",
+            g.slug AS group_slug,
+            g.name AS group_name,
+            s.language,
             s.source_code,
             s.status,
             s.execution_time_ms,
@@ -596,11 +823,13 @@ async fn get_submission(
         FROM submissions s
         JOIN problems p ON p.id = s.problem_id
         LEFT JOIN groups g ON g.id = s.group_id
-        WHERE s.id = $1 AND ($2 OR ((g.id IS NULL OR g.is_public) AND p.id IN (SELECT id FROM public_problem_ids)))
+        -- Własne zgłoszenie jest zawsze widoczne, także po usunięciu z grupy lub ukryciu zadania.
+        WHERE s.id = $1
+          AND s.user_id = $2
         "#,
-        id,
-        request_has_valid_admin_token(&headers, &state)
     )
+    .bind(id)
+    .bind(viewer.id)
     .fetch_optional(&state.db)
     .await
     .map_err(|err| {
@@ -632,7 +861,8 @@ async fn get_submission(
             memory_kb,
             points,
             max_points,
-            diagnostic
+            diagnostic,
+            group_number
         FROM submission_test_results
         WHERE submission_id = $1
         ORDER BY ordinal ASC
@@ -662,6 +892,7 @@ async fn get_submission(
         group_id: sub.group_id,
         group_slug: sub.group_slug,
         group_name: sub.group_name,
+        language: sub.language,
         source_code: sub.source_code,
         status: sub.status,
         execution_time_ms: sub.execution_time_ms,

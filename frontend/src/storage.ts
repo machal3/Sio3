@@ -10,10 +10,90 @@ interface ProblemProgressEntry {
   updatedAt: string;
 }
 
-type ProgressMap = Record<string, ProblemProgressEntry>;
+export type ProgressMap = Record<string, ProblemProgressEntry>;
 
 const THEME_KEY = "pw_judge_theme";
-const PROGRESS_KEY = "pw_judge_user_progress_v1";
+const PROGRESS_PREFIX = "pw_judge_user_progress_v1";
+const DRAFT_PREFIX = "pw_judge_code_draft_";
+
+/**
+ * Szkice kodu i postępy są przypisane do konta (komputery w laboratoriach są współdzielone):
+ * klucze mają przestrzeń `u<id>` albo `anon`. Po zalogowaniu dane anonimowe przechodzą na konto,
+ * po wylogowaniu dane konta są usuwane z przeglądarki.
+ */
+let storageScope = "anon";
+
+function progressKey(scope = storageScope): string {
+  return `${PROGRESS_PREFIX}_${scope}`;
+}
+
+function scopedKeys(scope: string): string[] {
+  const keys: string[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (key?.startsWith(`${DRAFT_PREFIX}${scope}_`) || key === progressKey(scope)) {
+      keys.push(key);
+    }
+  }
+  return keys;
+}
+
+/** Dane sprzed wprowadzenia kont (bez przestrzeni) traktujemy jak anonimowe. */
+function migrateLegacyKeys(): void {
+  const legacy: string[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (key && /^pw_judge_code_draft_\d+$/.test(key)) legacy.push(key);
+  }
+  for (const key of legacy) {
+    const target = `${DRAFT_PREFIX}anon_${key.slice(DRAFT_PREFIX.length)}`;
+    if (localStorage.getItem(target) === null) {
+      localStorage.setItem(target, localStorage.getItem(key) ?? "");
+    }
+    localStorage.removeItem(key);
+  }
+  const oldProgress = localStorage.getItem(PROGRESS_PREFIX);
+  if (oldProgress !== null) {
+    if (localStorage.getItem(progressKey("anon")) === null) {
+      localStorage.setItem(progressKey("anon"), oldProgress);
+    }
+    localStorage.removeItem(PROGRESS_PREFIX);
+  }
+}
+
+try {
+  migrateLegacyKeys();
+} catch {
+  // Brak dostępu do localStorage
+}
+
+export function setStorageUser(userId: number | null): void {
+  const next = userId === null ? "anon" : `u${userId}`;
+  try {
+    migrateLegacyKeys();
+    if (next !== "anon") {
+      for (const key of scopedKeys("anon")) {
+        const target = key.replace(/_anon(_|$)/, `_${next}$1`);
+        if (localStorage.getItem(target) === null) {
+          localStorage.setItem(target, localStorage.getItem(key) ?? "");
+        }
+        localStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Brak dostępu do localStorage
+  }
+  storageScope = next;
+}
+
+export function clearUserStorage(userId: number): void {
+  try {
+    for (const key of scopedKeys(`u${userId}`)) localStorage.removeItem(key);
+  } catch {
+    // Brak dostępu do localStorage
+  }
+}
+const LAST_PROBLEM_PREFIX = "pw_judge_last_problem_";
 
 export const DEFAULT_CPP_TEMPLATE = `#include <iostream>
 
@@ -42,33 +122,90 @@ export function applyAndSaveTheme(theme: ThemeMode): void {
   try {
     localStorage.setItem(THEME_KEY, theme);
   } catch {
-    // Brak dostępu do localStorage w trybie prywatnym
+    // Brak dostępu do localStorage
   }
 }
 
-function draftKey(problemId: number): string {
-  return `pw_judge_code_draft_${problemId}`;
+function draftKey(problemId: number, language?: string): string {
+  return language
+    ? `${DRAFT_PREFIX}${storageScope}_${problemId}_${language}`
+    : `${DRAFT_PREFIX}${storageScope}_${problemId}`;
 }
 
-export function loadCodeDraft(problemId: number): string | null {
+export function loadCodeDraft(
+  problemId: number,
+  language?: string
+): string | null {
   try {
+    if (language) {
+      const langDraft = localStorage.getItem(draftKey(problemId, language));
+      if (langDraft !== null) return langDraft;
+      if (language === "cpp20" || language === "c17") {
+        return localStorage.getItem(draftKey(problemId));
+      }
+      return null;
+    }
     return localStorage.getItem(draftKey(problemId));
   } catch {
     return null;
   }
 }
 
-export function saveCodeDraft(problemId: number, code: string): void {
+export function saveCodeDraft(
+  problemId: number,
+  code: string,
+  language?: string
+): void {
   try {
-    localStorage.setItem(draftKey(problemId), code);
+    localStorage.setItem(draftKey(problemId, language), code);
   } catch {
-    // Ignorujemy przepełnienie localStorage
+    // Przepełnienie localStorage
+  }
+}
+
+export function loadLastLanguage(problemId: number): string | null {
+  try {
+    return localStorage.getItem(
+      `${DRAFT_PREFIX}${storageScope}_lang_${problemId}`
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function saveLastLanguage(problemId: number, language: string): void {
+  try {
+    localStorage.setItem(
+      `${DRAFT_PREFIX}${storageScope}_lang_${problemId}`,
+      language
+    );
+  } catch {
+    // Ignorujemy
+  }
+}
+
+export function getLastProblemId(groupSlug?: string | null): number | undefined {
+  try {
+    const raw = sessionStorage.getItem(`${LAST_PROBLEM_PREFIX}${groupSlug ?? "_global"}`);
+    if (!raw) return undefined;
+    const num = Number(raw);
+    return Number.isSafeInteger(num) && num > 0 ? num : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function setLastProblemId(problemId: number, groupSlug?: string | null): void {
+  try {
+    sessionStorage.setItem(`${LAST_PROBLEM_PREFIX}${groupSlug ?? "_global"}`, String(problemId));
+  } catch {
+    // Ignorujemy brak sessionStorage
   }
 }
 
 export function readProgressMap(): ProgressMap {
   try {
-    const raw = localStorage.getItem(PROGRESS_KEY);
+    const raw = localStorage.getItem(progressKey());
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (parsed && typeof parsed === "object") {
@@ -82,7 +219,7 @@ export function readProgressMap(): ProgressMap {
 
 function writeProgressMap(map: ProgressMap): void {
   try {
-    localStorage.setItem(PROGRESS_KEY, JSON.stringify(map));
+    localStorage.setItem(progressKey(), JSON.stringify(map));
   } catch {
     // Ignorujemy błędy zapisu
   }
@@ -115,7 +252,6 @@ export function recordSubmissionEvaluated(
   const key = String(problemId);
   const prev = map[key];
 
-  // Aktualizujemy status lokalny, jeśli zgłoszenie pochodzi z tej przeglądarki lub użytkownik już próbował zadania
   const belongsToUser = prev?.submissionIds.includes(submissionId) ?? false;
   if (!belongsToUser) {
     return;
@@ -130,6 +266,14 @@ export function recordSubmissionEvaluated(
   writeProgressMap(map);
 }
 
+export function formatTimeLimit(ms: number): string {
+  if (ms < 1000) return `${ms} ms`;
+  const sec = ms / 1000;
+  if (ms % 1000 === 0) return `${sec} s`;
+  if (ms % 100 === 0) return `${sec.toFixed(1)} s`;
+  return `${sec.toFixed(2)} s`;
+}
+
 export function formatMemoryMb(kb: number | null | undefined): string {
   if (kb === null || kb === undefined) return "—";
   const mb = kb / 1024;
@@ -138,5 +282,47 @@ export function formatMemoryMb(kb: number | null | undefined): string {
 
 export function formatMemoryDetailed(kb: number | null | undefined): string {
   if (kb === null || kb === undefined) return "—";
-  return `${(kb / 1024).toFixed(2)} MB (${kb} KB)`;
+  return `${(kb / 1024).toFixed(2)} MB`;
+}
+
+const shortTimeFmt = new Intl.DateTimeFormat("pl-PL", {
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+const shortDayMonthFmt = new Intl.DateTimeFormat("pl-PL", {
+  day: "numeric",
+  month: "short",
+});
+
+const shortDayMonthYearFmt = new Intl.DateTimeFormat("pl-PL", {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+});
+
+export function formatCompactTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const isYesterday =
+    date.getFullYear() === yesterday.getFullYear() &&
+    date.getMonth() === yesterday.getMonth() &&
+    date.getDate() === yesterday.getDate();
+
+  const time = shortTimeFmt.format(date);
+  if (sameDay) return `dziś, ${time}`;
+  if (isYesterday) return `wczoraj, ${time}`;
+  if (date.getFullYear() === now.getFullYear()) {
+    return `${shortDayMonthFmt.format(date)}, ${time}`;
+  }
+  return `${shortDayMonthYearFmt.format(date)}, ${time}`;
 }

@@ -1,60 +1,157 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { fetchSubmissionDetail, submitSolution } from "../api";
 import { CodeWorkspace } from "../components/CodeWorkspace";
 import {
-  DEFAULT_CPP_TEMPLATE,
+  resolveEffectiveLanguages,
+  starterCodeForLanguage,
+} from "../languages";
+import {
   loadCodeDraft,
+  loadLastLanguage,
   recordSubmissionCreated,
   recordSubmissionEvaluated,
   saveCodeDraft,
+  saveLastLanguage,
   type ThemeMode,
 } from "../storage";
-import type { ProblemDetail, SubmissionDetail } from "../types";
+import type { LanguageId, ProblemDetail, SubmissionDetail } from "../types";
 
 interface ProblemWorkspacePageProps {
   theme: ThemeMode;
   problem: ProblemDetail;
   groupId?: number;
+  groupLanguages?: LanguageId[];
+  onSubmissionCreated?: () => void;
 }
 
 interface LocationState {
   restoredFromSubmissionId?: number;
+  restoredLanguage?: LanguageId;
 }
 
-export function ProblemWorkspacePage({ theme, problem, groupId }: ProblemWorkspacePageProps) {
+export function ProblemWorkspacePage({
+  theme,
+  problem,
+  groupId,
+  groupLanguages,
+  onSubmissionCreated,
+}: ProblemWorkspacePageProps) {
   const location = useLocation();
+  const allowedLanguages = useMemo(
+    () =>
+      resolveEffectiveLanguages(
+        problem.eval_mode,
+        problem.allowed_languages,
+        groupLanguages
+      ),
+    [problem.eval_mode, problem.allowed_languages, groupLanguages]
+  );
+
+  const [language, setLanguage] = useState<LanguageId>(() => {
+    const locState = location.state as LocationState | null;
+    if (
+      locState?.restoredLanguage &&
+      allowedLanguages.includes(locState.restoredLanguage)
+    ) {
+      return locState.restoredLanguage;
+    }
+    const saved = loadLastLanguage(problem.id);
+    if (saved && allowedLanguages.includes(saved)) {
+      return saved;
+    }
+    return allowedLanguages[0];
+  });
+
+  const starterCode = useMemo(
+    () =>
+      starterCodeForLanguage(
+        language,
+        problem.eval_mode,
+        problem.starter_code
+      ),
+    [language, problem.eval_mode, problem.starter_code]
+  );
+
   const [error, setError] = useState<string | null>(null);
-  const [code, setCode] = useState(() => loadCodeDraft(problem.id) ?? (problem.starter_code || DEFAULT_CPP_TEMPLATE));
+  const [code, setCode] = useState(
+    () => loadCodeDraft(problem.id, language) ?? starterCode
+  );
   const [restoredNotice, setRestoredNotice] = useState<string | null>(null);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [activeSubmissionId, setActiveSubmissionId] = useState<number | null>(null);
-  const [activeSubmission, setActiveSubmission] = useState<SubmissionDetail | null>(null);
+  const [activeSubmissionId, setActiveSubmissionId] = useState<number | null>(
+    null
+  );
+  const [activeSubmission, setActiveSubmission] =
+    useState<SubmissionDetail | null>(null);
   const [loadingSubmission, setLoadingSubmission] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   useEffect(() => {
+    if (!allowedLanguages.includes(language)) {
+      const fallback = allowedLanguages[0];
+      setLanguage(fallback);
+      const nextStarter = starterCodeForLanguage(
+        fallback,
+        problem.eval_mode,
+        problem.starter_code
+      );
+      setCode(loadCodeDraft(problem.id, fallback) ?? nextStarter);
+    }
+  }, [
+    allowedLanguages,
+    language,
+    problem.id,
+    problem.eval_mode,
+    problem.starter_code,
+  ]);
+
+  useEffect(() => {
     const locState = location.state as LocationState | null;
     if (locState?.restoredFromSubmissionId) {
-      setRestoredNotice(`Wklejono kod ze zgłoszenia #${locState.restoredFromSubmissionId}`);
+      setRestoredNotice(`Ze zgłoszenia #${locState.restoredFromSubmissionId}`);
       const t = window.setTimeout(() => setRestoredNotice(null), 4000);
       return () => window.clearTimeout(t);
     }
     setRestoredNotice(null);
   }, [location.state]);
 
-  const handleCodeChange = useCallback((next: string) => {
-    setCode(next);
-    saveCodeDraft(problem.id, next);
-  }, [problem.id]);
+  const handleLanguageChange = useCallback(
+    (nextLang: LanguageId) => {
+      if (nextLang === language || !allowedLanguages.includes(nextLang)) return;
+      setLanguage(nextLang);
+      saveLastLanguage(problem.id, nextLang);
+      const nextStarter = starterCodeForLanguage(
+        nextLang,
+        problem.eval_mode,
+        problem.starter_code
+      );
+      setCode(loadCodeDraft(problem.id, nextLang) ?? nextStarter);
+      setRestoredNotice(null);
+    },
+    [
+      language,
+      allowedLanguages,
+      problem.id,
+      problem.eval_mode,
+      problem.starter_code,
+    ]
+  );
+
+  const handleCodeChange = useCallback(
+    (next: string) => {
+      setCode(next);
+      saveCodeDraft(problem.id, next, language);
+    },
+    [problem.id, language]
+  );
 
   const handleReset = useCallback(() => {
-    const template = problem.starter_code || DEFAULT_CPP_TEMPLATE;
-    setCode(template);
-    saveCodeDraft(problem.id, template);
+    setCode(starterCode);
+    saveCodeDraft(problem.id, starterCode, language);
     setRestoredNotice(null);
-  }, [problem]);
+  }, [problem.id, starterCode, language]);
 
   const handleSubmit = useCallback(async () => {
     if (isSubmitting || !code.trim()) return;
@@ -66,8 +163,14 @@ export function ProblemWorkspacePage({ theme, problem, groupId }: ProblemWorkspa
     setActiveSubmissionId(null);
 
     try {
-      const created = await submitSolution(problem.id, code, groupId);
+      const created = await submitSolution(
+        problem.id,
+        code,
+        groupId,
+        language
+      );
       recordSubmissionCreated(problem.id, created.id);
+      onSubmissionCreated?.();
       setActiveSubmissionId(created.id);
     } catch (err: unknown) {
       setLoadingSubmission(false);
@@ -78,13 +181,11 @@ export function ProblemWorkspacePage({ theme, problem, groupId }: ProblemWorkspa
     } finally {
       setIsSubmitting(false);
     }
-  }, [problem, isSubmitting, code, groupId]);
+  }, [problem.id, isSubmitting, code, groupId, language, onSubmissionCreated]);
 
-  // Globalny skrót Ctrl+Enter, gdy fokus jest poza edytorem.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-        // Jeśli fokus jest wewnątrz CodeMirror, jego własna mapa klawiszy już obsługuje zdarzenie
         const target = e.target as HTMLElement | null;
         if (target?.closest(".cm-editor")) {
           return;
@@ -97,7 +198,6 @@ export function ProblemWorkspacePage({ theme, problem, groupId }: ProblemWorkspa
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [handleSubmit]);
 
-  // Polling wyniku wysłanego zgłoszenia co 800 ms dopóki trwa sprawdzanie
   useEffect(() => {
     if (activeSubmissionId === null) return;
 
@@ -119,7 +219,11 @@ export function ProblemWorkspacePage({ theme, problem, groupId }: ProblemWorkspa
         if (inProgress) {
           timerId = window.setTimeout(pollOnce, 800);
         } else {
-          recordSubmissionEvaluated(detail.problem_id, detail.id, detail.status);
+          recordSubmissionEvaluated(
+            detail.problem_id,
+            detail.id,
+            detail.status
+          );
         }
       } catch (err: unknown) {
         if (!cancelled) {
@@ -140,37 +244,44 @@ export function ProblemWorkspacePage({ theme, problem, groupId }: ProblemWorkspa
   }, [activeSubmissionId]);
 
   return (
-    <>
+    <div className="flex min-h-0 flex-1 flex-col">
       {error && (
-        <div className="mx-3 my-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3.5 py-2 text-xs text-red-700 dark:text-red-300 flex items-center justify-between">
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 border-b border-red-700/30 bg-red-600/10 px-4 py-2.5 text-xs text-red-800 dark:border-red-400/30 dark:text-red-300"
+        >
           <span>{error}</span>
           <button
             type="button"
             onClick={() => setError(null)}
-            className="font-medium underline cursor-pointer"
+            className="cursor-pointer font-medium underline"
           >
             Zamknij
           </button>
         </div>
       )}
 
-      <div className="flex min-h-[520px] flex-1 flex-col overflow-hidden rounded-xl border border-zinc-200 dark:border-zinc-800">
-        <CodeWorkspace
-          code={code}
-          evalMode={problem.eval_mode}
-          theme={theme}
-          isSubmitting={isSubmitting}
-          restoredNotice={restoredNotice}
-          onChange={handleCodeChange}
-          onReset={handleReset}
-          onSubmit={() => void handleSubmit()}
-          drawerOpen={drawerOpen}
-          onOpenDrawer={() => setDrawerOpen(true)}
-          onCloseDrawer={() => setDrawerOpen(false)}
-          activeSubmission={activeSubmission}
-          loadingSubmission={loadingSubmission}
-        />
-      </div>
-    </>
+      <CodeWorkspace
+        code={code}
+        starterCode={starterCode}
+        evalMode={problem.eval_mode}
+        language={language}
+        allowedLanguages={allowedLanguages}
+        onLanguageChange={handleLanguageChange}
+        timeLimitMs={problem.time_limit_ms}
+        memoryLimitKb={problem.memory_limit_kb}
+        theme={theme}
+        isSubmitting={isSubmitting}
+        restoredNotice={restoredNotice}
+        onChange={handleCodeChange}
+        onReset={handleReset}
+        onSubmit={() => void handleSubmit()}
+        drawerOpen={drawerOpen}
+        onOpenDrawer={() => setDrawerOpen(true)}
+        onCloseDrawer={() => setDrawerOpen(false)}
+        activeSubmission={activeSubmission}
+        loadingSubmission={loadingSubmission}
+      />
+    </div>
   );
 }

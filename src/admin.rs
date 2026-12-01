@@ -3,31 +3,43 @@ use std::io::{Cursor, Read};
 use std::path::Component;
 
 use anyhow::{bail, Context, Result};
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Request, State};
+use axum::extract::{
+    DefaultBodyLimit, FromRequestParts, MatchedPath, Multipart, Path, Query, RawPathParams, Request,
+    State,
+};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
-use chrono::Datelike;
+use chrono::{Datelike, NaiveDate};
 use serde_json::{json, Value};
 use tokio::fs;
 use tracing::{error, info, warn};
 
 use crate::api::{api_error, ApiError, AppState};
+use crate::auth::{admin_user_routes, CurrentUser};
 use crate::models::{
-    AttachProblemRequest, CreateGroupRequest, CreateGroupTaskCategoryRequest, GroupProblemDto,
-    GroupSummaryDto, GroupTaskCategoryDto, RejudgeResponse, UpdateGroupTaskRequest,
+    default_io_languages_vec, normalize_allowed_languages, AttachProblemRequest,
+    BulkGroupTasksRequest, CreateGroupRequest, CreateGroupTaskCategoryRequest,
+    DeleteGroupTaskCategoryQuery, DeleteGroupTaskCategoryResponse, GroupProblemDto,
+    GroupSummaryDto, GroupTaskCategoryDto, ProblemSummaryDto, RejudgeResponse,
+    ReorderGroupTaskCategoriesRequest, UpdateGroupRequest, UpdateGroupTaskCategoryRequest,
+    UpdateGroupTaskRequest, UpdateProblemRequest,
 };
 
 /// Maksymalny rozmiar przesłanego archiwum `.zip` (64 MiB).
 const MAX_ZIP_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
-/// Maksymalna liczba wpisów wewnątrz archiwum `.zip`.
-const MAX_ZIP_ENTRIES: usize = 500;
-/// Maksymalny rozmiar pojedynczego rozpakowanego pliku testowego (32 MiB).
-const MAX_SINGLE_UNPACKED_BYTES: usize = 32 * 1024 * 1024;
-/// Maksymalny łączny rozmiar wszystkich rozpakowanych plików z jednego `.zip` (128 MiB — ochrona przed Zip-Bomb).
-const MAX_TOTAL_UNPACKED_BYTES: usize = 128 * 1024 * 1024;
+/// Maksymalna liczba wpisów wewnątrz archiwum `.zip` (zadania olimpijskie mają setki testów).
+const MAX_ZIP_ENTRIES: usize = 2000;
+/// Maksymalny rozmiar pojedynczego rozpakowanego pliku testowego (64 MiB).
+pub(crate) const MAX_SINGLE_UNPACKED_BYTES: usize = 64 * 1024 * 1024;
+/// Maksymalny łączny rozmiar wszystkich rozpakowanych plików z jednego `.zip` (256 MiB — ochrona przed Zip-Bomb).
+/// shortcut: cała paczka jest rozpakowywana do pamięci; przy większych testach przejść na zapis strumieniowy na dysk.
+const MAX_TOTAL_UNPACKED_BYTES: usize = 256 * 1024 * 1024;
+/// Domyślna maksymalna liczba punktów nowego zadania.
+const DEFAULT_MAX_SCORE: i32 = 100;
+pub(crate) const MAX_PROBLEM_SCORE: i32 = 100_000;
 
 const DEFAULT_CPP_STARTER: &str = r#"#include <iostream>
 
@@ -48,6 +60,8 @@ const DEFAULT_C_STARTER: &str = r#"#include <stddef.h>
 #[derive(Debug)]
 struct UnpackedTestPair {
     stem: String,
+    /// Numer grupy (podzadania) wykryty z nazwy pliku; 0 = przykłady.
+    group: i32,
     is_sample_hint: bool,
     input_bytes: Vec<u8>,
     output_bytes: Vec<u8>,
@@ -60,46 +74,67 @@ struct UnpackedProblemPackage {
     harness_c: Option<Vec<u8>>,
 }
 
-/// Porównuje token administratora w stałym czasie względem długości wzorca (ochrona przed timing attack).
-pub fn is_valid_admin_token(expected: Option<&str>, provided: Option<&str>) -> bool {
-    let (Some(exp), Some(prov)) = (expected, provided) else {
-        return false;
-    };
-    let exp_bytes = exp.as_bytes();
-    let prov_bytes = prov.as_bytes();
-    if exp_bytes.is_empty() || exp_bytes.len() != prov_bytes.len() {
-        return false;
-    }
-
-    let mut diff: u8 = 0;
-    for (&a, &b) in exp_bytes.iter().zip(prov_bytes.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
-/// Sprawdza, czy nagłówek `X-Admin-Token` w żądaniu HTTP jest poprawny.
-pub fn request_has_valid_admin_token(headers: &axum::http::HeaderMap, state: &AppState) -> bool {
-    let provided = headers
-        .get("x-admin-token")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    is_valid_admin_token(state.admin_token.as_deref(), provided)
-}
-
-/// Middleware `axum` chroniący wszystkie trasy `/api/admin/...`.
-pub async fn require_admin_token(
+/// Middleware `axum` chroniący wszystkie trasy `/api/admin/...`: admin ma pełny dostęp,
+/// ćwiczeniowiec tylko do własnych grup (`/groups/:group_id/...`) i zadań (`/problems/:problem_id/...`),
+/// bez zarządzania kontami (`/users...`).
+pub async fn require_admin(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    if !request_has_valid_admin_token(req.headers(), &state) {
-        return Err(api_error(
-            StatusCode::UNAUTHORIZED,
-            "Brak lub nieprawidłowy nagłówek X-Admin-Token",
-        ));
+    let (mut parts, body) = req.into_parts();
+    let user = CurrentUser::from_request_parts(&mut parts, &state).await?;
+    if !user.is_admin {
+        let forbidden = |msg| Err(api_error(StatusCode::FORBIDDEN, msg));
+        if !user.is_instructor {
+            return forbidden("Ta operacja wymaga uprawnień administratora");
+        }
+        let matched = parts
+            .extensions
+            .get::<MatchedPath>()
+            .map(|m| m.as_str().to_owned())
+            .unwrap_or_default();
+        let route = matched.split_once("/admin").map_or(matched.as_str(), |(_, r)| r);
+        let params = RawPathParams::from_request_parts(&mut parts, &state).await.ok();
+        let param = |key: &str| {
+            params.as_ref().and_then(|p| {
+                p.iter()
+                    .find(|(k, _)| *k == key)
+                    .and_then(|(_, v)| v.parse::<i32>().ok())
+            })
+        };
+        // `/problems/:problem_id/groups/:group_id` to grupy testów, więc o rodzaju zasobu decyduje pierwszy segment.
+        let owner_check = if route.starts_with("/users") {
+            return forbidden("Zarządzanie kontami jest dostępne tylko dla administratora");
+        } else if route.starts_with("/groups/") {
+            Some((
+                "SELECT EXISTS(SELECT 1 FROM groups WHERE id = $1 AND owner_id = $2)",
+                param("group_id"),
+            ))
+        } else if route.starts_with("/problems/") {
+            Some((
+                "SELECT EXISTS(SELECT 1 FROM problems WHERE id = $1 AND owner_id = $2)",
+                param("problem_id"),
+            ))
+        } else {
+            None
+        };
+        if let Some((sql, id)) = owner_check {
+            let owns = sqlx::query_scalar::<_, bool>(sql)
+                .bind(id.unwrap_or(0))
+                .bind(user.id)
+                .fetch_one(&state.db)
+                .await
+                .map_err(|err| {
+                    error!(error = %err, "Błąd sprawdzania właściciela zasobu");
+                    api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+                })?;
+            if !owns {
+                return forbidden("Możesz zarządzać tylko własnymi grupami i zadaniami");
+            }
+        }
     }
-    Ok(next.run(req).await)
+    Ok(next.run(Request::from_parts(parts, body)).await)
 }
 
 pub fn admin_routes(state: AppState) -> Router<AppState> {
@@ -107,8 +142,13 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/session", get(verify_admin_session))
         .route("/groups", post(create_group))
         .route(
+            "/groups/:group_id",
+            patch(update_group).delete(delete_group),
+        )
+        .route(
             "/groups/:group_id/problems",
-            post(upload_problem_to_group).layer(DefaultBodyLimit::max(MAX_ZIP_UPLOAD_BYTES + 2 * 1024 * 1024)),
+            post(upload_problem_to_group)
+                .layer(DefaultBodyLimit::max(MAX_ZIP_UPLOAD_BYTES + 2 * 1024 * 1024)),
         )
         .route(
             "/groups/:group_id/attach-problem",
@@ -119,12 +159,32 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
             post(create_group_task_category),
         )
         .route(
+            "/groups/:group_id/categories/reorder",
+            post(reorder_group_task_categories),
+        )
+        .route(
+            "/groups/:group_id/categories/:category_id",
+            patch(rename_group_task_category).delete(delete_group_task_category),
+        )
+        .route(
+            "/groups/:group_id/problems/:problem_id",
+            delete(detach_problem_from_group),
+        )
+        .route(
             "/groups/:group_id/problems/:problem_id/organization",
             post(update_group_task),
         )
+        .route("/groups/:group_id/tasks/bulk", post(bulk_update_group_tasks))
+        .route(
+            "/problems/:problem_id",
+            patch(update_problem).delete(delete_problem_permanently),
+        )
         .route("/problems/:problem_id/rejudge", post(rejudge_problem))
+        .merge(admin_user_routes())
+        .merge(crate::test_admin::test_admin_routes())
+        .merge(crate::group_members::group_member_routes())
         .fallback(|| async { StatusCode::NOT_FOUND })
-        .layer(middleware::from_fn_with_state(state, require_admin_token))
+        .layer(middleware::from_fn_with_state(state, require_admin))
 }
 
 async fn verify_admin_session() -> Json<Value> {
@@ -133,6 +193,7 @@ async fn verify_admin_session() -> Json<Value> {
 
 async fn create_group(
     State(state): State<AppState>,
+    user: CurrentUser,
     Json(payload): Json<CreateGroupRequest>,
 ) -> Result<(StatusCode, Json<GroupSummaryDto>), ApiError> {
     let name = payload.name.trim();
@@ -163,19 +224,37 @@ async fn create_group(
     }
 
     let description = payload.description.trim().to_string();
+    let allowed_languages = match payload.allowed_languages.as_deref() {
+        Some(raw) => normalize_allowed_languages(raw)
+            .map_err(|err| api_error(StatusCode::BAD_REQUEST, &err.to_string()))?,
+        None => default_io_languages_vec(),
+    };
 
-    let inserted = sqlx::query!(
+    #[derive(sqlx::FromRow)]
+    struct CreatedGroupRow {
+        id: i32,
+        slug: String,
+        name: String,
+        description: String,
+        is_public: bool,
+        allowed_languages: Vec<String>,
+        created_at: chrono::DateTime<chrono::Utc>,
+    }
+
+    let inserted = sqlx::query_as::<_, CreatedGroupRow>(
         r#"
-        INSERT INTO groups (slug, name, description, is_public)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO groups (slug, name, description, is_public, allowed_languages, owner_id)
+        VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT (slug) DO NOTHING
-        RETURNING id, slug, name, description, is_public, created_at
+        RETURNING id, slug, name, description, is_public, allowed_languages, created_at
         "#,
-        slug,
-        name,
-        description,
-        payload.is_public,
     )
+    .bind(&slug)
+    .bind(name)
+    .bind(&description)
+    .bind(payload.is_public)
+    .bind(&allowed_languages)
+    .bind(user.id)
     .fetch_optional(&state.db)
     .await
     .map_err(|err| {
@@ -203,10 +282,147 @@ async fn create_group(
             name: g.name,
             description: g.description,
             is_public: g.is_public,
+            allowed_languages: g.allowed_languages,
             problem_count: 0,
             created_at: g.created_at,
+            owner_id: Some(user.id),
         }),
     ))
+}
+
+async fn update_group(
+    State(state): State<AppState>,
+    Path(group_id): Path<i32>,
+    Json(payload): Json<UpdateGroupRequest>,
+) -> Result<Json<GroupSummaryDto>, ApiError> {
+    let name = payload.name.trim();
+    if name.is_empty() || name.len() > 255 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Nazwa grupy nie może być pusta (maks. 255 znaków)",
+        ));
+    }
+    if name.contains('\0') || payload.description.contains('\0') {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Pola tekstowe nie mogą zawierać bajtów zerowych (NUL)",
+        ));
+    }
+    let description = payload.description.trim();
+    let allowed_languages = match payload.allowed_languages.as_deref() {
+        Some(raw) => Some(
+            normalize_allowed_languages(raw)
+                .map_err(|err| api_error(StatusCode::BAD_REQUEST, &err.to_string()))?,
+        ),
+        None => None,
+    };
+
+    #[derive(sqlx::FromRow)]
+    struct UpdatedGroupRow {
+        id: i32,
+        slug: String,
+        name: String,
+        description: String,
+        is_public: bool,
+        allowed_languages: Vec<String>,
+        problem_count: i64,
+        created_at: chrono::DateTime<chrono::Utc>,
+        owner_id: Option<i32>,
+    }
+
+    let updated = sqlx::query_as::<_, UpdatedGroupRow>(
+        r#"
+        UPDATE groups g
+        SET name = $2,
+            description = $3,
+            is_public = $4,
+            allowed_languages = COALESCE($5, g.allowed_languages)
+        WHERE g.id = $1
+        RETURNING
+            g.id,
+            g.slug,
+            g.name,
+            g.description,
+            g.is_public,
+            g.allowed_languages,
+            (SELECT COUNT(*) FROM group_problems gp WHERE gp.group_id = g.id) AS problem_count,
+            g.created_at,
+            g.owner_id
+        "#,
+    )
+    .bind(group_id)
+    .bind(name)
+    .bind(description)
+    .bind(payload.is_public)
+    .bind(&allowed_languages)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|err| {
+        error!(group_id, error = %err, "Błąd aktualizacji grupy");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się zapisać ustawień grupy")
+    })?
+    .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Nie znaleziono grupy"))?;
+
+    Ok(Json(GroupSummaryDto {
+        id: updated.id,
+        slug: updated.slug,
+        name: updated.name,
+        description: updated.description,
+        is_public: updated.is_public,
+        allowed_languages: updated.allowed_languages,
+        problem_count: updated.problem_count,
+        created_at: updated.created_at,
+        owner_id: updated.owner_id,
+    }))
+}
+
+async fn delete_group(
+    State(state): State<AppState>,
+    Path(group_id): Path<i32>,
+) -> Result<Json<Value>, ApiError> {
+    let res = sqlx::query("DELETE FROM groups WHERE id = $1")
+        .bind(group_id)
+        .execute(&state.db)
+        .await
+        .map_err(|err| {
+            error!(group_id, error = %err, "Błąd usuwania grupy");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się usunąć grupy")
+        })?;
+
+    if res.rows_affected() == 0 {
+        return Err(api_error(StatusCode::NOT_FOUND, "Nie znaleziono grupy"));
+    }
+
+    info!(group_id, "Usunięto grupę zajęciową");
+    Ok(Json(json!({ "deleted": true, "id": group_id })))
+}
+
+async fn resolve_default_category_id(
+    conn: &mut sqlx::PgConnection,
+    group_id: i32,
+) -> std::result::Result<i32, sqlx::Error> {
+    if let Some(id) = sqlx::query_scalar::<_, i32>(
+        r#"
+        SELECT id
+        FROM group_task_categories
+        WHERE group_id = $1
+        ORDER BY (lower(name) = lower('Ogólne')) DESC, id ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(group_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        return Ok(id);
+    }
+
+    sqlx::query_scalar::<_, i32>(
+        "INSERT INTO group_task_categories (group_id, name) VALUES ($1, 'Ogólne') RETURNING id",
+    )
+    .bind(group_id)
+    .fetch_one(&mut *conn)
+    .await
 }
 
 async fn create_group_task_category(
@@ -223,7 +439,15 @@ async fn create_group_task_category(
     }
 
     let category = sqlx::query_as::<_, GroupTaskCategoryDto>(
-        "INSERT INTO group_task_categories (group_id, name) VALUES ($1, $2) RETURNING id, name",
+        r#"
+        INSERT INTO group_task_categories (group_id, name, display_order)
+        VALUES (
+            $1,
+            $2,
+            (SELECT COALESCE(MAX(display_order), 0) + 1 FROM group_task_categories WHERE group_id = $1)
+        )
+        RETURNING id, name, display_order
+        "#,
     )
     .bind(group_id)
     .bind(name)
@@ -243,6 +467,692 @@ async fn create_group_task_category(
     })?;
 
     Ok((StatusCode::CREATED, Json(category)))
+}
+
+async fn reorder_group_task_categories(
+    State(state): State<AppState>,
+    Path(group_id): Path<i32>,
+    Json(payload): Json<ReorderGroupTaskCategoriesRequest>,
+) -> Result<Json<Vec<GroupTaskCategoryDto>>, ApiError> {
+    if !payload.ordered_category_ids.is_empty() {
+        let mut tx = state.db.begin().await.map_err(|err| {
+            error!(group_id, error = %err, "Błąd otwarcia transakcji zmiany kolejności kategorii");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+        })?;
+
+        sqlx::query(
+            r#"
+            UPDATE group_task_categories c
+            SET display_order = ord.idx::int4
+            FROM UNNEST($2::int4[]) WITH ORDINALITY AS ord(cid, idx)
+            WHERE c.group_id = $1 AND c.id = ord.cid
+            "#,
+        )
+        .bind(group_id)
+        .bind(&payload.ordered_category_ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            error!(group_id, error = %err, "Błąd zmiany kolejności kategorii");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Nie udało się zapisać kolejności kategorii",
+            )
+        })?;
+
+        let offset = payload.ordered_category_ids.len() as i32;
+        sqlx::query(
+            r#"
+            WITH rest AS (
+                SELECT id, ROW_NUMBER() OVER (ORDER BY display_order ASC, id ASC)::int4 AS rn
+                FROM group_task_categories
+                WHERE group_id = $1 AND NOT (id = ANY($2))
+            )
+            UPDATE group_task_categories c
+            SET display_order = $3 + rest.rn
+            FROM rest
+            WHERE c.id = rest.id
+            "#,
+        )
+        .bind(group_id)
+        .bind(&payload.ordered_category_ids)
+        .bind(offset)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            error!(group_id, error = %err, "Błąd aktualizacji pozostałych kategorii");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Nie udało się zapisać kolejności kategorii",
+            )
+        })?;
+
+        tx.commit().await.map_err(|err| {
+            error!(group_id, error = %err, "Błąd zatwierdzania kolejności kategorii");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+        })?;
+    }
+
+    let categories = sqlx::query_as::<_, GroupTaskCategoryDto>(
+        "SELECT id, name, display_order FROM group_task_categories WHERE group_id = $1 ORDER BY display_order ASC, id ASC",
+    )
+    .bind(group_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|err| {
+        error!(group_id, error = %err, "Błąd odczytu kategorii po zmianie kolejności");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+    })?;
+
+    Ok(Json(categories))
+}
+
+async fn rename_group_task_category(
+    State(state): State<AppState>,
+    Path((group_id, category_id)): Path<(i32, i32)>,
+    Json(payload): Json<UpdateGroupTaskCategoryRequest>,
+) -> Result<Json<GroupTaskCategoryDto>, ApiError> {
+    let name = payload.name.trim();
+    if name.is_empty() || name.chars().count() > 100 || name.contains('\0') {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Podaj nazwę kategorii (maks. 100 znaków)",
+        ));
+    }
+
+    let updated = sqlx::query_as::<_, GroupTaskCategoryDto>(
+        "UPDATE group_task_categories SET name = $3 WHERE group_id = $1 AND id = $2 RETURNING id, name, display_order",
+    )
+    .bind(group_id)
+    .bind(category_id)
+    .bind(name)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|err| {
+        if err
+            .as_database_error()
+            .is_some_and(|db_err| db_err.is_unique_violation())
+        {
+            return api_error(
+                StatusCode::CONFLICT,
+                "Kategoria o tej nazwie już istnieje w grupie",
+            );
+        }
+        error!(group_id, category_id, error = %err, "Błąd zmiany nazwy kategorii");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się zmienić nazwy kategorii")
+    })?
+    .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Nie znaleziono kategorii w tej grupie"))?;
+
+    Ok(Json(updated))
+}
+
+async fn delete_group_task_category(
+    State(state): State<AppState>,
+    Path((group_id, category_id)): Path<(i32, i32)>,
+    Query(query): Query<DeleteGroupTaskCategoryQuery>,
+) -> Result<Json<DeleteGroupTaskCategoryResponse>, ApiError> {
+    let mut tx = state.db.begin().await.map_err(|err| {
+        error!(error = %err, "Błąd otwarcia transakcji usuwania kategorii");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+    })?;
+
+    let existing_name = sqlx::query_scalar::<_, String>(
+        "SELECT name FROM group_task_categories WHERE group_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(group_id)
+    .bind(category_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|err| {
+        error!(group_id, category_id, error = %err, "Błąd odczytu kategorii do usunięcia");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+    })?
+    .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Nie znaleziono kategorii w tej grupie"))?;
+
+    let moved_to_category_id: Option<i32>;
+    let affected_tasks: u64;
+
+    if query.remove_tasks {
+        let detached = sqlx::query(
+            "DELETE FROM group_problems WHERE group_id = $1 AND category_id = $2",
+        )
+        .bind(group_id)
+        .bind(category_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            error!(group_id, category_id, error = %err, "Błąd odpinania zadań usuwanej kategorii");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się odpiąć zadań kategorii")
+        })?;
+        affected_tasks = detached.rows_affected();
+        moved_to_category_id = None;
+
+        sqlx::query("DELETE FROM group_task_categories WHERE group_id = $1 AND id = $2")
+            .bind(group_id)
+            .bind(category_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                error!(group_id, category_id, error = %err, "Błąd usuwania kategorii");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się usunąć kategorii")
+            })?;
+
+        let _ = resolve_default_category_id(&mut tx, group_id)
+            .await
+            .map_err(|err| {
+                error!(group_id, error = %err, "Błąd odtwarzania domyślnej kategorii");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+            })?;
+    } else {
+        let dest_id = if let Some(target_id) = query.target_category_id {
+            if target_id == category_id {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "Kategoria docelowa musi być inna niż usuwana",
+                ));
+            }
+            let exists = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM group_task_categories WHERE group_id = $1 AND id = $2)",
+            )
+            .bind(group_id)
+            .bind(target_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|err| {
+                error!(error = %err, "Błąd sprawdzania kategorii docelowej");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+            })?;
+
+            if !exists {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "Wybrana kategoria docelowa nie należy do tej grupy",
+                ));
+            }
+            target_id
+        } else {
+            let fallback = sqlx::query_scalar::<_, i32>(
+                r#"
+                SELECT id
+                FROM group_task_categories
+                WHERE group_id = $1 AND id <> $2
+                ORDER BY (lower(name) = lower('Ogólne')) DESC, id ASC
+                LIMIT 1
+                "#,
+            )
+            .bind(group_id)
+            .bind(category_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| {
+                error!(error = %err, "Błąd wyszukiwania kategorii zastępczej");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+            })?;
+
+            match fallback {
+                Some(id) => id,
+                None => {
+                    if existing_name.to_lowercase() == "ogólne" {
+                        return Err(api_error(
+                            StatusCode::BAD_REQUEST,
+                            "Nie można usunąć jedynej domyślnej kategorii „Ogólne”",
+                        ));
+                    }
+                    sqlx::query_scalar::<_, i32>(
+                        "INSERT INTO group_task_categories (group_id, name) VALUES ($1, 'Ogólne') RETURNING id",
+                    )
+                    .bind(group_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|err| {
+                        error!(error = %err, "Błąd tworzenia kategorii domyślnej Ogólne");
+                        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+                    })?
+                }
+            }
+        };
+
+        let moved = sqlx::query(
+            "UPDATE group_problems SET category_id = $3 WHERE group_id = $1 AND category_id = $2",
+        )
+        .bind(group_id)
+        .bind(category_id)
+        .bind(dest_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            error!(group_id, category_id, dest_id, error = %err, "Błąd przenoszenia zadań z usuwanej kategorii");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się przenieść zadań")
+        })?;
+        affected_tasks = moved.rows_affected();
+        moved_to_category_id = Some(dest_id);
+
+        sqlx::query("DELETE FROM group_task_categories WHERE group_id = $1 AND id = $2")
+            .bind(group_id)
+            .bind(category_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                error!(group_id, category_id, error = %err, "Błąd usuwania kategorii");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się usunąć kategorii")
+            })?;
+    }
+
+    let categories = sqlx::query_as::<_, GroupTaskCategoryDto>(
+        "SELECT id, name, display_order FROM group_task_categories WHERE group_id = $1 ORDER BY display_order ASC, id ASC",
+    )
+    .bind(group_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|err| {
+        error!(group_id, error = %err, "Błąd odczytu kategorii po usunięciu");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+    })?;
+
+    tx.commit().await.map_err(|err| {
+        error!(error = %err, "Błąd zatwierdzania usunięcia kategorii");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+    })?;
+
+    Ok(Json(DeleteGroupTaskCategoryResponse {
+        categories,
+        moved_to_category_id,
+        affected_tasks,
+    }))
+}
+
+async fn detach_problem_from_group(
+    State(state): State<AppState>,
+    Path((group_id, problem_id)): Path<(i32, i32)>,
+) -> Result<Json<Value>, ApiError> {
+    let res = sqlx::query("DELETE FROM group_problems WHERE group_id = $1 AND problem_id = $2")
+        .bind(group_id)
+        .bind(problem_id)
+        .execute(&state.db)
+        .await
+        .map_err(|err| {
+            error!(group_id, problem_id, error = %err, "Błąd odpinania zadania z grupy");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się usunąć zadania z grupy")
+        })?;
+
+    if res.rows_affected() == 0 {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "Nie znaleziono zadania w tej grupie",
+        ));
+    }
+
+    Ok(Json(json!({ "detached": true, "problem_id": problem_id })))
+}
+
+async fn remove_problem_dir_safe(problems_dir: &std::path::Path, problem_id: i32) {
+    if problem_id <= 0 {
+        return;
+    }
+    let dir = problems_dir.join(problem_id.to_string());
+    if let Err(err) = fs::remove_dir_all(&dir).await {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            warn!(
+                problem_id,
+                path = %dir.display(),
+                error = %err,
+                "Nie udało się usunąć katalogu plików zadania z dysku"
+            );
+        }
+    }
+}
+
+async fn bulk_update_group_tasks(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(group_id): Path<i32>,
+    Json(payload): Json<BulkGroupTasksRequest>,
+) -> Result<Json<Value>, ApiError> {
+    match payload {
+        BulkGroupTasksRequest::MoveCategory {
+            problem_ids,
+            category_id,
+        } => {
+            if problem_ids.is_empty() {
+                return Ok(Json(json!({ "updated_count": 0 })));
+            }
+            let res = sqlx::query(
+                "UPDATE group_problems SET category_id = $3
+                 WHERE group_id = $1 AND problem_id = ANY($2)",
+            )
+            .bind(group_id)
+            .bind(&problem_ids)
+            .bind(category_id)
+            .execute(&state.db)
+            .await
+            .map_err(|err| {
+                if err
+                    .as_database_error()
+                    .is_some_and(|db_err| db_err.is_foreign_key_violation())
+                {
+                    return api_error(StatusCode::BAD_REQUEST, "Wybierz kategorię z tej grupy");
+                }
+                error!(group_id, error = %err, "Błąd zbiorczej zmiany kategorii zadań");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się przenieść zadań")
+            })?;
+            Ok(Json(json!({ "updated_count": res.rows_affected() })))
+        }
+        BulkGroupTasksRequest::SetDueDate {
+            problem_ids,
+            due_date,
+        } => {
+            if due_date.is_some_and(|date| !(1..=9999).contains(&date.year())) {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "Podaj poprawny termin zadania",
+                ));
+            }
+            if problem_ids.is_empty() {
+                return Ok(Json(json!({ "updated_count": 0 })));
+            }
+            let res = sqlx::query(
+                "UPDATE group_problems SET due_date = $3
+                 WHERE group_id = $1 AND problem_id = ANY($2)",
+            )
+            .bind(group_id)
+            .bind(&problem_ids)
+            .bind(due_date)
+            .execute(&state.db)
+            .await
+            .map_err(|err| {
+                error!(group_id, error = %err, "Błąd zbiorczego ustawiania terminu zadań");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się zapisać terminów")
+            })?;
+            Ok(Json(json!({ "updated_count": res.rows_affected() })))
+        }
+        BulkGroupTasksRequest::Detach { problem_ids } => {
+            if problem_ids.is_empty() {
+                return Ok(Json(json!({ "detached_count": 0 })));
+            }
+            let res = sqlx::query(
+                "DELETE FROM group_problems WHERE group_id = $1 AND problem_id = ANY($2)",
+            )
+            .bind(group_id)
+            .bind(&problem_ids)
+            .execute(&state.db)
+            .await
+            .map_err(|err| {
+                error!(group_id, error = %err, "Błąd zbiorczego odpinania zadań");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się odpiąć zadań")
+            })?;
+            Ok(Json(json!({ "detached_count": res.rows_affected() })))
+        }
+        BulkGroupTasksRequest::DeletePermanent { problem_ids } => {
+            let valid_ids: Vec<i32> = problem_ids.into_iter().filter(|&id| id > 0).collect();
+            if valid_ids.is_empty() {
+                return Ok(Json(json!({ "deleted_ids": Vec::<i32>::new() })));
+            }
+            let deleted_ids = sqlx::query_scalar::<_, i32>(
+                // Ćwiczeniowiec trwale usuwa tylko własne zadania; cudze są pomijane.
+                "DELETE FROM problems WHERE id = ANY($1) AND ($2 OR owner_id = $3) RETURNING id",
+            )
+            .bind(&valid_ids)
+            .bind(user.is_admin)
+            .bind(user.id)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|err| {
+                error!(group_id, error = %err, "Błąd trwałego usuwania zadań");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się trwale usunąć zadań")
+            })?;
+
+            for pid in &deleted_ids {
+                remove_problem_dir_safe(&state.problems_dir, *pid).await;
+            }
+
+            info!(group_id, ?deleted_ids, "Trwale usunięto wybrane zadania");
+            Ok(Json(json!({ "deleted_ids": deleted_ids })))
+        }
+        BulkGroupTasksRequest::Reorder {
+            ordered_problem_ids,
+        } => {
+            if ordered_problem_ids.is_empty() {
+                return Ok(Json(json!({ "updated_count": 0 })));
+            }
+            let res = sqlx::query(
+                r#"
+                UPDATE group_problems gp
+                SET display_order = ord.idx::int4
+                FROM UNNEST($2::int4[]) WITH ORDINALITY AS ord(pid, idx)
+                WHERE gp.group_id = $1 AND gp.problem_id = ord.pid
+                "#,
+            )
+            .bind(group_id)
+            .bind(&ordered_problem_ids)
+            .execute(&state.db)
+            .await
+            .map_err(|err| {
+                error!(group_id, error = %err, "Błąd zmiany kolejności zadań");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się zapisać kolejności")
+            })?;
+            Ok(Json(json!({ "updated_count": res.rows_affected() })))
+        }
+    }
+}
+
+async fn update_problem(
+    State(state): State<AppState>,
+    Path(problem_id): Path<i32>,
+    Json(payload): Json<UpdateProblemRequest>,
+) -> Result<Json<ProblemSummaryDto>, ApiError> {
+    let title = payload.title.trim();
+    let statement = payload.statement_md.trim();
+    if title.is_empty() || title.len() > 255 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Podaj tytuł zadania (maks. 255 znaków)",
+        ));
+    }
+    if statement.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Treść zadania nie może być pusta",
+        ));
+    }
+    if title.contains('\0')
+        || statement.contains('\0')
+        || payload
+            .starter_code
+            .as_deref()
+            .is_some_and(|s| s.contains('\0'))
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Pola tekstowe nie mogą zawierać bajtów zerowych (NUL)",
+        ));
+    }
+    if !(100..=30_000).contains(&payload.time_limit_ms) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Limit czasu musi mieścić się w przedziale 100..30000 ms",
+        ));
+    }
+    if !(4..=2048).contains(&payload.memory_limit_mb) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Limit pamięci musi mieścić się w przedziale 4..2048 MiB",
+        ));
+    }
+    let memory_limit_kb = payload.memory_limit_mb.saturating_mul(1024);
+    if !payload
+        .max_submissions_per_user
+        .map_or(true, |n| (1..=1000).contains(&n))
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Limit zgłoszeń musi mieścić się w przedziale 1..1000 (puste = bez limitu)",
+        ));
+    }
+    let allowed_languages_override = match payload.allowed_languages.as_deref() {
+        Some([]) | None => None,
+        Some(raw) => Some(
+            normalize_allowed_languages(raw)
+                .map_err(|err| api_error(StatusCode::BAD_REQUEST, &err.to_string()))?,
+        ),
+    };
+
+    if let Some(groups) = &payload.groups {
+        let total: i64 = groups.iter().map(|g| i64::from(g.points)).sum();
+        if groups.iter().any(|g| !(0..=MAX_PROBLEM_SCORE).contains(&g.points))
+            || total > i64::from(MAX_PROBLEM_SCORE)
+        {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                &format!("Punkty grup muszą być nieujemne, a ich suma nie większa niż {MAX_PROBLEM_SCORE}"),
+            ));
+        }
+        if groups.iter().any(|g| g.name.chars().count() > 100 || g.name.contains('\0')) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "Nazwa grupy może mieć maks. 100 znaków",
+            ));
+        }
+    }
+
+    let db_error = |err: sqlx::Error| {
+        error!(problem_id, error = %err, "Błąd aktualizacji zadania");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się zapisać zmian w zadaniu")
+    };
+    let mut tx = state.db.begin().await.map_err(db_error)?;
+
+    // Wyniki zależą tylko od zapisanych werdyktów i punktów grup — nazwa, treść czy limity ich nie zmieniają.
+    let old_points: HashMap<i64, i32> =
+        sqlx::query_as::<_, (i64, i32)>("SELECT id, points FROM test_groups WHERE problem_id = $1")
+            .bind(problem_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .collect();
+    let points_changed = payload
+        .groups
+        .iter()
+        .flatten()
+        .any(|g| old_points.get(&g.id) != Some(&g.points));
+
+    for group in payload.groups.iter().flatten() {
+        let updated = sqlx::query(
+            "UPDATE test_groups SET name = $3, points = $4 WHERE id = $1 AND problem_id = $2",
+        )
+        .bind(group.id)
+        .bind(problem_id)
+        .bind(group.name.trim())
+        .bind(group.points)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if updated.rows_affected() == 0 {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "Grupa testów nie należy do tego zadania",
+            ));
+        }
+    }
+
+    #[derive(sqlx::FromRow)]
+    struct UpdatedProblemRow {
+        id: i32,
+        slug: String,
+        title: String,
+        eval_mode: String,
+        has_custom_checker: bool,
+        time_limit_ms: i32,
+        memory_limit_kb: i32,
+        test_count: i64,
+        max_points: i32,
+    }
+
+    let row = sqlx::query_as::<_, UpdatedProblemRow>(
+        r#"
+        UPDATE problems p
+        SET title = $2,
+            statement = $3,
+            starter_code = COALESCE($4, p.starter_code),
+            time_limit_ms = $5,
+            memory_limit_kb = $6,
+            max_submissions_per_user = $7,
+            allowed_languages = CASE WHEN p.eval_mode = 'c_unit' THEN NULL ELSE $8 END,
+            is_shared = COALESCE($9, p.is_shared)
+        WHERE p.id = $1
+        RETURNING
+            p.id,
+            p.slug,
+            p.title,
+            p.eval_mode,
+            (p.checker_path IS NOT NULL) AS has_custom_checker,
+            p.time_limit_ms,
+            p.memory_limit_kb,
+            (SELECT COUNT(*) FROM test_cases tc WHERE tc.problem_id = p.id) AS test_count,
+            (SELECT COALESCE(SUM(tg.points), 0)::int4 FROM test_groups tg WHERE tg.problem_id = p.id) AS max_points
+        "#,
+    )
+    .bind(problem_id)
+    .bind(title)
+    .bind(statement)
+    .bind(payload.starter_code.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    .bind(payload.time_limit_ms)
+    .bind(memory_limit_kb)
+    .bind(payload.max_submissions_per_user)
+    .bind(&allowed_languages_override)
+    .bind(payload.is_shared)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_error)?
+    .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Nie znaleziono zadania"))?;
+
+    // Tylko nowa punktacja grup zmienia wyniki — przeliczamy je z zapisanych werdyktów, bez ponownego uruchamiania.
+    let rescored = if points_changed {
+        crate::scoring::rescore_problem(&mut tx, problem_id)
+            .await
+            .map_err(|err| {
+                error!(problem_id, error = %err, "Błąd przeliczania wyników zadania");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się przeliczyć wyników zgłoszeń")
+            })?
+    } else {
+        0
+    };
+    tx.commit().await.map_err(db_error)?;
+    info!(problem_id, rescored, "Zapisano zadanie");
+
+    Ok(Json(ProblemSummaryDto {
+        id: row.id,
+        slug: row.slug,
+        title: row.title,
+        eval_mode: row.eval_mode,
+        has_custom_checker: row.has_custom_checker,
+        time_limit_ms: row.time_limit_ms,
+        memory_limit_kb: row.memory_limit_kb,
+        test_count: row.test_count,
+        max_points: row.max_points,
+    }))
+}
+
+async fn delete_problem_permanently(
+    State(state): State<AppState>,
+    Path(problem_id): Path<i32>,
+) -> Result<Json<Value>, ApiError> {
+    let deleted = sqlx::query_scalar::<_, i32>("DELETE FROM problems WHERE id = $1 RETURNING id")
+        .bind(problem_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|err| {
+            error!(problem_id, error = %err, "Błąd trwałego usuwania zadania");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się usunąć zadania")
+        })?;
+
+    if deleted.is_none() {
+        return Err(api_error(StatusCode::NOT_FOUND, "Nie znaleziono zadania"));
+    }
+
+    remove_problem_dir_safe(&state.problems_dir, problem_id).await;
+    info!(problem_id, "Trwale usunięto zadanie wraz z plikami testów");
+
+    Ok(Json(json!({ "deleted": true, "id": problem_id })))
 }
 
 async fn update_group_task(
@@ -289,14 +1199,30 @@ async fn update_group_task(
 
 async fn attach_existing_problem_to_group(
     State(state): State<AppState>,
+    user: CurrentUser,
     Path(group_id): Path<i32>,
     Json(payload): Json<AttachProblemRequest>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
+) -> Result<(StatusCode, Json<GroupProblemDto>), ApiError> {
+    if payload
+        .due_date
+        .is_some_and(|date| !(1..=9999).contains(&date.year()))
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Podaj poprawny termin zadania",
+        ));
+    }
+
+    let mut tx = state.db.begin().await.map_err(|err| {
+        error!(error = %err, "Błąd otwarcia transakcji podpinania zadania");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+    })?;
+
     let group_exists = sqlx::query_scalar!(
         r#"SELECT EXISTS(SELECT 1 FROM groups WHERE id = $1) AS "exists!""#,
         group_id
     )
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|err| {
         error!(error = %err, "Błąd weryfikacji istnienia grupy");
@@ -307,20 +1233,40 @@ async fn attach_existing_problem_to_group(
         return Err(api_error(StatusCode::NOT_FOUND, "Grupa nie istnieje"));
     }
 
-    let problem_exists = sqlx::query_scalar!(
-        r#"SELECT EXISTS(SELECT 1 FROM problems WHERE id = $1) AS "exists!""#,
-        payload.problem_id
+    // Ćwiczeniowiec podpina tylko własne zadania albo te z publicznej bazy.
+    let may_attach = sqlx::query_scalar::<_, bool>(
+        "SELECT $3 OR is_shared OR COALESCE(owner_id = $2, FALSE) FROM problems WHERE id = $1",
     )
-    .fetch_one(&state.db)
+    .bind(payload.problem_id)
+    .bind(user.id)
+    .bind(user.is_admin)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|err| {
         error!(error = %err, "Błąd weryfikacji istnienia zadania");
         api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
     })?;
 
-    if !problem_exists {
-        return Err(api_error(StatusCode::NOT_FOUND, "Zadanie nie istnieje"));
+    match may_attach {
+        None => return Err(api_error(StatusCode::NOT_FOUND, "Zadanie nie istnieje")),
+        Some(false) => {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "To zadanie nie jest Twoje ani nie należy do publicznej bazy",
+            ))
+        }
+        Some(true) => {}
     }
+
+    let category_id = match payload.category_id {
+        Some(cid) => cid,
+        None => resolve_default_category_id(&mut tx, group_id)
+            .await
+            .map_err(|err| {
+                error!(error = %err, "Błąd wyznaczania kategorii domyślnej");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+            })?,
+    };
 
     let order = match payload.display_order {
         Some(o) => o,
@@ -333,7 +1279,7 @@ async fn attach_existing_problem_to_group(
                 "#,
                 group_id
             )
-            .fetch_one(&state.db)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|err| {
                 error!(error = %err, "Błąd wyliczania display_order");
@@ -342,20 +1288,30 @@ async fn attach_existing_problem_to_group(
         }
     };
 
-    sqlx::query!(
+    sqlx::query(
         r#"
-        INSERT INTO group_problems (group_id, problem_id, display_order)
-        VALUES ($1, $2, $3)
+        INSERT INTO group_problems (group_id, problem_id, display_order, category_id, due_date)
+        VALUES ($1, $2, $3, $4, $5)
         ON CONFLICT (group_id, problem_id) DO UPDATE
-        SET display_order = EXCLUDED.display_order
+        SET display_order = EXCLUDED.display_order,
+            category_id = EXCLUDED.category_id,
+            due_date = EXCLUDED.due_date
         "#,
-        group_id,
-        payload.problem_id,
-        order,
     )
-    .execute(&state.db)
+    .bind(group_id)
+    .bind(payload.problem_id)
+    .bind(order)
+    .bind(category_id)
+    .bind(payload.due_date)
+    .execute(&mut *tx)
     .await
     .map_err(|err| {
+        if err
+            .as_database_error()
+            .is_some_and(|db_err| db_err.is_foreign_key_violation())
+        {
+            return api_error(StatusCode::BAD_REQUEST, "Wybierz kategorię z tej grupy");
+        }
         error!(error = %err, "Błąd podpinania zadania do grupy");
         api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -363,18 +1319,54 @@ async fn attach_existing_problem_to_group(
         )
     })?;
 
-    Ok((
-        StatusCode::OK,
-        Json(json!({
-            "group_id": group_id,
-            "problem_id": payload.problem_id,
-            "display_order": order,
-        })),
-    ))
+    let attached = sqlx::query_as::<_, GroupProblemDto>(
+        r#"
+        SELECT
+            p.id,
+            p.slug,
+            p.title,
+            p.eval_mode,
+            (p.checker_path IS NOT NULL) AS has_custom_checker,
+            p.time_limit_ms,
+            p.memory_limit_kb,
+            COUNT(tc.id) AS test_count,
+            (SELECT COALESCE(SUM(tg.points), 0)::int4 FROM test_groups tg WHERE tg.problem_id = p.id) AS max_points,
+            gp.display_order,
+            gp.category_id,
+            gp.due_date,
+            p.max_submissions_per_user,
+            p.allowed_languages,
+            0::int8 AS user_submission_count,
+            FALSE AS user_solved,
+            NULL::text AS user_last_status,
+            NULL::int4 AS user_best_score
+        FROM group_problems gp
+        JOIN problems p ON p.id = gp.problem_id
+        LEFT JOIN test_cases tc ON tc.problem_id = p.id
+        WHERE gp.group_id = $1 AND gp.problem_id = $2
+        GROUP BY p.id, gp.display_order, gp.category_id, gp.due_date
+        "#,
+    )
+    .bind(group_id)
+    .bind(payload.problem_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|err| {
+        error!(error = %err, "Błąd odczytu podpiętego zadania");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+    })?;
+
+    tx.commit().await.map_err(|err| {
+        error!(error = %err, "Błąd zatwierdzania podpięcia zadania");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+    })?;
+
+    Ok((StatusCode::OK, Json(attached)))
 }
 
 async fn upload_problem_to_group(
     State(state): State<AppState>,
+    user: CurrentUser,
     Path(group_id): Path<i32>,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<GroupProblemDto>), ApiError> {
@@ -403,7 +1395,10 @@ async fn upload_problem_to_group(
     let mut starter_code: Option<String> = None;
     let mut time_limit_ms: i32 = 1000;
     let mut memory_limit_kb: i32 = 262_144;
+    let mut max_score: i32 = DEFAULT_MAX_SCORE;
     let mut category_id: Option<i32> = None;
+    let mut due_date: Option<NaiveDate> = None;
+    let mut allowed_languages: Option<Vec<String>> = None;
     let mut display_order: Option<i32> = None;
     let mut zip_bytes: Option<Vec<u8>> = None;
 
@@ -501,10 +1496,61 @@ async fn upload_problem_to_group(
                     memory_limit_kb = mb.saturating_mul(1024);
                 }
             }
+            "max_score" => {
+                if !text.trim().is_empty() {
+                    max_score = text.trim().parse::<i32>().map_err(|_| {
+                        api_error(
+                            StatusCode::BAD_REQUEST,
+                            "Pole `max_score` musi być liczbą całkowitą",
+                        )
+                    })?;
+                }
+            }
             "category_id" => {
-                category_id = Some(text.trim().parse::<i32>().map_err(|_| {
-                    api_error(StatusCode::BAD_REQUEST, "Wybierz poprawną kategorię zadania")
-                })?);
+                if !text.trim().is_empty() {
+                    category_id = Some(text.trim().parse::<i32>().map_err(|_| {
+                        api_error(StatusCode::BAD_REQUEST, "Wybierz poprawną kategorię zadania")
+                    })?);
+                }
+            }
+            "due_date" => {
+                if !text.trim().is_empty() {
+                    let parsed =
+                        NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").map_err(|_| {
+                            api_error(StatusCode::BAD_REQUEST, "Podaj poprawny termin zadania")
+                        })?;
+                    if !(1..=9999).contains(&parsed.year()) {
+                        return Err(api_error(
+                            StatusCode::BAD_REQUEST,
+                            "Podaj poprawny termin zadania",
+                        ));
+                    }
+                    due_date = Some(parsed);
+                }
+            }
+            "allowed_languages" => {
+                let raw = text.trim();
+                if !raw.is_empty() {
+                    let items: Vec<String> = if raw.starts_with('[') {
+                        serde_json::from_str::<Vec<String>>(raw).map_err(|_| {
+                            api_error(
+                                StatusCode::BAD_REQUEST,
+                                "Nieprawidłowy format pola `allowed_languages`",
+                            )
+                        })?
+                    } else {
+                        raw.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    };
+                    if !items.is_empty() {
+                        allowed_languages = Some(
+                            normalize_allowed_languages(&items)
+                                .map_err(|err| api_error(StatusCode::BAD_REQUEST, &err.to_string()))?,
+                        );
+                    }
+                }
             }
             "display_order" => {
                 if !text.trim().is_empty() {
@@ -556,12 +1602,15 @@ async fn upload_problem_to_group(
         ));
     }
 
-    let raw_zip = zip_bytes.ok_or_else(|| {
-        api_error(
+    if !(1..=MAX_PROBLEM_SCORE).contains(&max_score) {
+        return Err(api_error(
             StatusCode::BAD_REQUEST,
-            "Brak paczki `.zip` z testami (pole `tests_zip`)",
-        )
-    })?;
+            &format!("Maksymalna liczba punktów musi mieścić się w przedziale 1..{MAX_PROBLEM_SCORE}"),
+        ));
+    }
+
+    // Bez paczki: zadanie powstaje bez testów, które admin doda ręcznie w oknie „Testy i grupy”.
+    let raw_zip = zip_bytes;
 
     let base_slug = match slug.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
         Some(s) => {
@@ -576,15 +1625,22 @@ async fn upload_problem_to_group(
         None => slugify_ascii(&title),
     };
 
-    let unpacked = tokio::task::spawn_blocking(move || unpack_problem_zip(&raw_zip))
-        .await
-        .map_err(|_| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Przerwano zadanie rozpakowywania archiwum .zip",
-            )
-        })?
-        .map_err(|err| api_error(StatusCode::BAD_REQUEST, &err.to_string()))?;
+    let unpacked = match raw_zip {
+        Some(raw_zip) => tokio::task::spawn_blocking(move || unpack_problem_zip(&raw_zip))
+            .await
+            .map_err(|_| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Przerwano zadanie rozpakowywania archiwum .zip",
+                )
+            })?
+            .map_err(|err| api_error(StatusCode::BAD_REQUEST, &err.to_string()))?,
+        None => UnpackedProblemPackage {
+            tests: Vec::new(),
+            checker_cpp: None,
+            harness_c: None,
+        },
+    };
 
     if eval_mode == "c_unit" && unpacked.harness_c.is_none() {
         return Err(api_error(
@@ -608,21 +1664,29 @@ async fn upload_problem_to_group(
         api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
     })?;
 
-    let problem_id = sqlx::query_scalar!(
+    let stored_languages = if eval_mode == "c_unit" {
+        None
+    } else {
+        allowed_languages
+    };
+
+    let problem_id = sqlx::query_scalar::<_, i32>(
         r#"
-        INSERT INTO problems (slug, title, statement, time_limit_ms, memory_limit_kb, eval_mode, starter_code)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        INSERT INTO problems (slug, title, statement, time_limit_ms, memory_limit_kb, eval_mode, starter_code, allowed_languages, owner_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         ON CONFLICT (slug) DO NOTHING
         RETURNING id
         "#,
-        base_slug,
-        title,
-        statement,
-        time_limit_ms,
-        memory_limit_kb,
-        eval_mode,
-        starter,
     )
+    .bind(&base_slug)
+    .bind(&title)
+    .bind(&statement)
+    .bind(time_limit_ms)
+    .bind(memory_limit_kb)
+    .bind(&eval_mode)
+    .bind(&starter)
+    .bind(&stored_languages)
+    .bind(user.id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|err| {
@@ -681,20 +1745,31 @@ async fn upload_problem_to_group(
             harness_rel = Some(format!("{problem_id}/harness.c"));
         }
 
-        let count = unpacked.tests.len() as i32;
-        let base_pts = 100 / count;
-        let remainder = 100 % count;
-        let mut total_pts = 0;
+        let mut group_numbers: Vec<i32> = unpacked.tests.iter().map(|t| t.group).collect();
+        if group_numbers.is_empty() {
+            // Zadanie bez testów: jedna grupa na wszystkie punkty, testy dojdą ręcznie.
+            group_numbers.push(1);
+        }
+        let group_points = split_points(max_score, &group_numbers);
+        let has_examples_group = group_numbers.contains(&0);
+        let mut group_ids = HashMap::new();
+        for (&number, &points) in &group_points {
+            let name = if number == 0 { "Przykłady" } else { "" };
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO test_groups (problem_id, number, name, points) VALUES ($1, $2, $3, $4) RETURNING id",
+            )
+            .bind(problem_id)
+            .bind(number)
+            .bind(name)
+            .bind(points)
+            .fetch_one(&mut *tx)
+            .await?;
+            group_ids.insert(number, id);
+        }
+        let total_pts: i32 = group_points.values().sum();
 
         for (idx, tc) in unpacked.tests.iter().enumerate() {
             let ordinal = (idx as i32) + 1;
-            let extra = if (idx as i32) >= (count - remainder) {
-                1
-            } else {
-                0
-            };
-            let pts = base_pts + extra;
-            total_pts += pts;
 
             let in_rel = format!("{problem_id}/{ordinal}.in");
             let out_rel = format!("{problem_id}/{ordinal}.out");
@@ -702,16 +1777,15 @@ async fn upload_problem_to_group(
             fs::write(problem_dir.join(format!("{ordinal}.in")), &tc.input_bytes).await?;
             fs::write(problem_dir.join(format!("{ordinal}.out")), &tc.output_bytes).await?;
 
-            let is_sample = ordinal == 1 || tc.is_sample_hint;
-            let test_name = if is_sample {
-                format!("{ordinal} (przykład — {})", tc.stem)
-            } else {
-                format!("{ordinal} ({})", tc.stem)
-            };
+            // Bez grupy 0 (np. paczka 1.in, 2.in…) przykładem jest pierwszy test, jak dotychczas.
+            let is_sample =
+                tc.group == 0 || tc.is_sample_hint || (!has_examples_group && ordinal == 1);
+            // Bez numeru w nazwie — numer testu zmienia się przy ręcznym dodawaniu/usuwaniu testów.
+            let test_name = tc.stem.clone();
 
             sqlx::query!(
                 r#"
-                INSERT INTO test_cases (problem_id, ordinal, name, input_path, expected_output_path, is_sample, points)
+                INSERT INTO test_cases (problem_id, ordinal, name, input_path, expected_output_path, is_sample, group_id)
                 VALUES ($1, $2, $3, $4, $5, $6, $7)
                 "#,
                 problem_id,
@@ -720,7 +1794,7 @@ async fn upload_problem_to_group(
                 in_rel,
                 out_rel,
                 is_sample,
-                pts,
+                group_ids[&tc.group],
             )
             .execute(&mut *tx)
             .await?;
@@ -766,14 +1840,27 @@ async fn upload_problem_to_group(
         }
     }
 
+    let resolved_category_id = match category_id {
+        Some(cid) => cid,
+        None => match resolve_default_category_id(&mut tx, group_id).await {
+            Ok(cid) => cid,
+            Err(err) => {
+                error!(error = %err, "Błąd wyznaczania kategorii domyślnej");
+                let _ = fs::remove_dir_all(&problem_dir).await;
+                return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych"));
+            }
+        },
+    };
+
     let category_id = match sqlx::query_scalar::<_, i32>(
-        "INSERT INTO group_problems (group_id, problem_id, display_order, category_id)
-         VALUES ($1, $2, $3, $4) RETURNING category_id",
+        "INSERT INTO group_problems (group_id, problem_id, display_order, category_id, due_date)
+         VALUES ($1, $2, $3, $4, $5) RETURNING category_id",
     )
     .bind(group_id)
     .bind(problem_id)
     .bind(order)
-    .bind(category_id)
+    .bind(resolved_category_id)
+    .bind(due_date)
     .fetch_one(&mut *tx)
     .await
     {
@@ -825,7 +1912,13 @@ async fn upload_problem_to_group(
             max_points,
             display_order: order,
             category_id,
-            due_date: None,
+            due_date,
+            max_submissions_per_user: None,
+            allowed_languages: stored_languages,
+            user_submission_count: 0,
+            user_solved: false,
+            user_last_status: None,
+            user_best_score: None,
         }),
     ))
 }
@@ -1050,9 +2143,10 @@ fn unpack_problem_zip(raw_zip: &[u8]) -> Result<UnpackedProblemPackage> {
 
     let mut stems: Vec<String> = inputs.keys().cloned().collect();
     stems.sort_by(|a, b| compare_test_stems(a, b));
+    let groups = assign_test_groups(&stems);
 
     let mut tests = Vec::with_capacity(stems.len());
-    for stem in stems {
+    for (stem, group) in stems.into_iter().zip(groups) {
         let Some(in_bytes) = inputs.remove(&stem) else {
             continue;
         };
@@ -1067,17 +2161,78 @@ fn unpack_problem_zip(raw_zip: &[u8]) -> Result<UnpackedProblemPackage> {
 
         tests.push(UnpackedTestPair {
             stem,
+            group,
             is_sample_hint,
             input_bytes: in_bytes,
             output_bytes: out_bytes,
         });
     }
 
+    // Kolejność: grupami, a w grupie wg nazwy (abc1a, abc1b, …).
+    tests.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| compare_test_stems(&a.stem, &b.stem)));
+
     Ok(UnpackedProblemPackage {
         tests,
         checker_cpp,
         harness_c,
     })
+}
+
+/// Numer grupy z nazwy testu wg konwencji OI: `<nazwa><grupa><litery>`, np. `abc3b` → 3, `7` → 7.
+/// Grupa 0 i testy `…ocen` / `sample` / `przyklad` / `example` to przykłady.
+fn parse_test_group(stem: &str) -> Option<i32> {
+    let lower = stem.to_ascii_lowercase();
+    if ["sample", "przyklad", "example"].iter().any(|w| lower.contains(w)) {
+        return Some(0);
+    }
+    if let Some(prefix) = lower.strip_suffix("ocen") {
+        if prefix.ends_with(|c: char| c.is_ascii_digit()) {
+            return Some(0);
+        }
+    }
+    let without_letters = lower.trim_end_matches(|c: char| c.is_ascii_lowercase());
+    let digits_start = without_letters
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    without_letters[digits_start..]
+        .parse::<i32>()
+        .ok()
+        .filter(|n| *n <= 100_000)
+}
+
+/// Grupy dla posortowanych nazw testów; nazwy bez numeru dostają kolejne wolne numery (każda osobno).
+fn assign_test_groups(stems: &[String]) -> Vec<i32> {
+    let parsed: Vec<Option<i32>> = stems.iter().map(|s| parse_test_group(s)).collect();
+    let mut next = parsed.iter().flatten().max().copied().unwrap_or(0) + 1;
+    parsed
+        .into_iter()
+        .map(|g| {
+            g.unwrap_or_else(|| {
+                next += 1;
+                next - 1
+            })
+        })
+        .collect()
+}
+
+/// Rozdziela `max_score` równo między grupy punktowane (numer > 0); reszta trafia do ostatnich grup.
+/// Grupa 0 (przykłady) dostaje 0 pkt, chyba że innych grup nie ma.
+fn split_points(max_score: i32, group_numbers: &[i32]) -> std::collections::BTreeMap<i32, i32> {
+    let mut groups: std::collections::BTreeMap<i32, i32> =
+        group_numbers.iter().map(|&g| (g, 0)).collect();
+    let scored: Vec<i32> = match groups.keys().filter(|&&g| g > 0).copied().collect::<Vec<_>>() {
+        v if v.is_empty() => groups.keys().copied().collect(),
+        v => v,
+    };
+    let count = scored.len() as i32;
+    if count == 0 {
+        return groups;
+    }
+    for (idx, g) in scored.iter().enumerate() {
+        let extra = i32::from((idx as i32) >= count - max_score % count);
+        groups.insert(*g, max_score / count + extra);
+    }
+    groups
 }
 
 fn compare_test_stems(a: &str, b: &str) -> std::cmp::Ordering {
@@ -1150,13 +2305,33 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     #[test]
-    fn validates_admin_token_in_constant_time() {
-        assert!(is_valid_admin_token(Some("tajny-123"), Some("tajny-123")));
-        assert!(!is_valid_admin_token(Some("tajny-123"), Some("tajny-124")));
-        assert!(!is_valid_admin_token(Some("tajny-123"), Some("tajny")));
-        assert!(!is_valid_admin_token(Some("tajny-123"), None));
-        assert!(!is_valid_admin_token(None, Some("tajny-123")));
-        assert!(!is_valid_admin_token(Some(""), Some("")));
+    fn detects_oi_test_groups_from_file_names() {
+        assert_eq!(parse_test_group("abc1a"), Some(1));
+        assert_eq!(parse_test_group("abc12b"), Some(12));
+        assert_eq!(parse_test_group("abc0"), Some(0));
+        assert_eq!(parse_test_group("abc1ocen"), Some(0));
+        assert_eq!(parse_test_group("sample1"), Some(0));
+        assert_eq!(parse_test_group("7"), Some(7));
+        assert_eq!(parse_test_group("3c"), Some(3));
+        assert_eq!(parse_test_group("duzy"), None);
+        assert_eq!(parse_test_group("t99999999999"), None);
+
+        let stems: Vec<String> = ["abc0", "abc1a", "abc1b", "abc2a", "duzy", "inny"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(assign_test_groups(&stems), vec![0, 1, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn splits_points_evenly_between_scored_groups() {
+        let pts = split_points(100, &[0, 1, 1, 2, 3]);
+        assert_eq!(pts[&0], 0);
+        assert_eq!((pts[&1], pts[&2], pts[&3]), (33, 33, 34));
+        assert_eq!(pts.values().sum::<i32>(), 100);
+        // Same przykłady — punkty i tak muszą gdzieś trafić.
+        assert_eq!(split_points(10, &[0]).get(&0), Some(&10));
+        assert_eq!(split_points(100, &[1, 2, 3, 4]).values().sum::<i32>(), 100);
     }
 
     #[test]
@@ -1206,5 +2381,337 @@ mod tests {
             zw.finish().unwrap();
         }
         assert!(unpack_problem_zip(evil_buf.get_ref()).is_err());
+    }
+
+    #[tokio::test]
+    async fn manages_group_categories_and_tasks_safely() {
+        use sqlx::postgres::PgPoolOptions;
+        use sqlx::Connection;
+
+        dotenvy::dotenv().ok();
+        let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL wymagane do testów admin");
+        let schema_name = format!("pw_judge_test_admin_ops_{}", std::process::id());
+
+        {
+            let mut setup_conn = sqlx::PgConnection::connect(&db_url).await.unwrap();
+            sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
+                .execute(&mut setup_conn)
+                .await
+                .unwrap();
+            sqlx::query(&format!("CREATE SCHEMA {schema_name}"))
+                .execute(&mut setup_conn)
+                .await
+                .unwrap();
+        }
+
+        let schema_clone = schema_name.clone();
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect(move |conn, _meta| {
+                let s = schema_clone.clone();
+                Box::pin(async move {
+                    sqlx::query(&format!("SET search_path TO {s}"))
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&db_url)
+            .await
+            .unwrap();
+
+        crate::db::init_and_migrate(&pool).await.unwrap();
+
+        let temp_problems =
+            std::env::temp_dir().join(format!("pw_judge_admin_test_probs_{}", std::process::id()));
+        fs::create_dir_all(temp_problems.join("4")).await.unwrap();
+        fs::write(temp_problems.join("4/1.in"), b"test").await.unwrap();
+
+        let state = AppState {
+            db: pool.clone(),
+            queue: crate::queue::RedisQueue::new("redis://127.0.0.1:6379/", "test_queue".into())
+                .unwrap(),
+            problems_dir: temp_problems.clone(),
+            frontend_dist_dir: temp_problems.clone(),
+            cookie_secure: false,
+        };
+
+        let admin_id: i32 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, is_admin) VALUES ('admin', 'x', TRUE) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let admin = CurrentUser {
+            id: admin_id,
+            username: "admin".into(),
+            is_admin: true,
+            is_instructor: false,
+        };
+
+        // 1. Tworzymy nową grupę (otrzymuje automatycznie kategorię 'Ogólne')
+        let (_, Json(group)) = create_group(
+            State(state.clone()),
+            admin.clone(),
+            Json(CreateGroupRequest {
+                slug: "lab-aisd".into(),
+                name: "Lab AiSD".into(),
+                description: "Opis".into(),
+                is_public: true,
+                allowed_languages: Some(vec!["cpp20".into(), "python3".into()]),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(group.allowed_languages, vec!["cpp20", "python3"]);
+
+        // 2. Dodajemy kategorię 'Grafy' i zmieniamy jej nazwę na 'Grafy i drzewa'
+        let (_, Json(cat)) = create_group_task_category(
+            State(state.clone()),
+            Path(group.id),
+            Json(CreateGroupTaskCategoryRequest {
+                name: "Grafy".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let Json(renamed_cat) = rename_group_task_category(
+            State(state.clone()),
+            Path((group.id, cat.id)),
+            Json(UpdateGroupTaskCategoryRequest {
+                name: "Grafy i drzewa".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(renamed_cat.name, "Grafy i drzewa");
+
+        // 2b. Dodajemy kolejną kategorię 'Dynamiki' i ustawiamy własną kolejność kategorii
+        let (_, Json(cat_dp)) = create_group_task_category(
+            State(state.clone()),
+            Path(group.id),
+            Json(CreateGroupTaskCategoryRequest {
+                name: "Dynamiki".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let Json(reordered_cats) = reorder_group_task_categories(
+            State(state.clone()),
+            Path(group.id),
+            Json(ReorderGroupTaskCategoriesRequest {
+                ordered_category_ids: vec![cat_dp.id, renamed_cat.id],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reordered_cats[0].id, cat_dp.id);
+        assert_eq!(reordered_cats[0].display_order, 1);
+        assert_eq!(reordered_cats[1].id, renamed_cat.id);
+        assert_eq!(reordered_cats[1].display_order, 2);
+
+        // 3. Podpinamy istniejące zadania #1 i #2 do kategorii 'Grafy i drzewa'
+        let due = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        // Ćwiczeniowiec nie podpina cudzego zadania spoza publicznej bazy.
+        let instructor_id: i32 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, is_instructor) VALUES ('cw', 'x', TRUE) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let instructor = CurrentUser {
+            id: instructor_id,
+            username: "cw".into(),
+            is_admin: false,
+            is_instructor: true,
+        };
+        let denied = attach_existing_problem_to_group(
+            State(state.clone()),
+            instructor.clone(),
+            Path(group.id),
+            Json(AttachProblemRequest {
+                problem_id: 1,
+                category_id: None,
+                due_date: None,
+                display_order: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
+
+        let (_, Json(p1)) = attach_existing_problem_to_group(
+            State(state.clone()),
+            admin.clone(),
+            Path(group.id),
+            Json(AttachProblemRequest {
+                problem_id: 1,
+                category_id: Some(renamed_cat.id),
+                due_date: Some(due),
+                display_order: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p1.category_id, renamed_cat.id);
+        assert_eq!(p1.due_date, Some(due));
+
+        let (_, Json(p2)) = attach_existing_problem_to_group(
+            State(state.clone()),
+            admin.clone(),
+            Path(group.id),
+            Json(AttachProblemRequest {
+                problem_id: 2,
+                category_id: Some(renamed_cat.id),
+                due_date: None,
+                display_order: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p2.category_id, renamed_cat.id);
+
+        // 4. Zmieniamy kolejność (2 przed 1) przez operację zbiorczą
+        let _ = bulk_update_group_tasks(
+            State(state.clone()),
+            admin.clone(),
+            Path(group.id),
+            Json(BulkGroupTasksRequest::Reorder {
+                ordered_problem_ids: vec![2, 1],
+            }),
+        )
+        .await
+        .unwrap();
+
+        let order_p2: i32 = sqlx::query_scalar(
+            "SELECT display_order FROM group_problems WHERE group_id = $1 AND problem_id = 2",
+        )
+        .bind(group.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(order_p2, 1);
+
+        // 5. Usuwamy kategorię 'Grafy i drzewa' z zachowaniem zadań -> trafiają do 'Ogólne'
+        let Json(del_res) = delete_group_task_category(
+            State(state.clone()),
+            Path((group.id, renamed_cat.id)),
+            Query(DeleteGroupTaskCategoryQuery {
+                remove_tasks: false,
+                target_category_id: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(del_res.affected_tasks, 2);
+        assert!(del_res.moved_to_category_id.is_some());
+
+        // 6. Edycja metadanych zadania #1 oraz trwałe usunięcie zadania #4 (wraz z katalogiem)
+        let Json(updated_prob) = update_problem(
+            State(state.clone()),
+            Path(1),
+            Json(UpdateProblemRequest {
+                title: "Suma A + B (zmienione)".into(),
+                statement_md: "Nowa treść".into(),
+                starter_code: None,
+                time_limit_ms: 1500,
+                memory_limit_mb: 128,
+                max_submissions_per_user: Some(3),
+                allowed_languages: Some(vec!["c17".into(), "python3".into()]),
+                groups: None,
+                is_shared: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated_prob.title, "Suma A + B (zmienione)");
+        assert_eq!(updated_prob.time_limit_ms, 1500);
+
+        let saved_langs: Option<Vec<String>> =
+            sqlx::query_scalar("SELECT allowed_languages FROM problems WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            saved_langs,
+            Some(vec!["c17".to_string(), "python3".to_string()])
+        );
+
+        let _ = delete_problem_permanently(State(state.clone()), Path(4))
+            .await
+            .unwrap();
+        assert!(!temp_problems.join("4").exists());
+
+        // Middleware: ćwiczeniowiec zarządza tylko własnymi grupami i zadaniami, bez kont użytkowników.
+        {
+            use sha2::{Digest, Sha256};
+            use tower::ServiceExt;
+
+            sqlx::query(
+                "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, NOW() + INTERVAL '1 hour')",
+            )
+            .bind(Sha256::digest(b"cw-token").to_vec())
+            .bind(instructor_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("UPDATE problems SET owner_id = $1 WHERE id = 2")
+                .bind(instructor_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let (_, Json(own_group)) = create_group(
+                State(state.clone()),
+                instructor.clone(),
+                Json(CreateGroupRequest {
+                    slug: "cw-grupa".into(),
+                    name: "Grupa ćwiczeniowca".into(),
+                    description: String::new(),
+                    is_public: false,
+                    allowed_languages: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+            let status = |path: String| {
+                let app = crate::api::build_router(state.clone());
+                async move {
+                    app.oneshot(
+                        Request::builder()
+                            .uri(path)
+                            .header("cookie", "pw_session=cw-token")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .status()
+                }
+            };
+            assert_eq!(status("/api/admin/users".into()).await, StatusCode::FORBIDDEN);
+            assert_eq!(status("/api/admin/session".into()).await, StatusCode::OK);
+            assert_eq!(
+                status(format!("/api/admin/groups/{}/members", group.id)).await,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                status(format!("/api/admin/groups/{}/members", own_group.id)).await,
+                StatusCode::OK
+            );
+            assert_eq!(status("/api/admin/problems/1/tests".into()).await, StatusCode::FORBIDDEN);
+            assert_eq!(status("/api/admin/problems/2/tests".into()).await, StatusCode::OK);
+        }
+
+        // Sprzątanie
+        let _ = fs::remove_dir_all(&temp_problems).await;
+        pool.close().await;
+        let mut cleanup_conn = sqlx::PgConnection::connect(&db_url).await.unwrap();
+        sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
+            .execute(&mut cleanup_conn)
+            .await
+            .unwrap();
     }
 }

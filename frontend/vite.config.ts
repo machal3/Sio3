@@ -7,6 +7,28 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [react(), tailwindcss()],
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks: {
+            editor: [
+              "@uiw/react-codemirror",
+              "@codemirror/lang-cpp",
+              "@codemirror/lang-python",
+              "@codemirror/theme-one-dark",
+              "@codemirror/view",
+            ],
+            markdown: [
+              "react-markdown",
+              "remark-gfm",
+              "remark-math",
+              "rehype-katex",
+              "katex",
+            ],
+          },
+        },
+      },
+    },
     server: {
       port: 5173,
       proxy: {

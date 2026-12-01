@@ -15,7 +15,8 @@ use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::models::{
-    CompilationOutcome, EvalMode, ProblemLimits, SubmissionStatus, TestCaseSpec, TestRunOutcome,
+    CompilationOutcome, EvalMode, Language, ProblemLimits, SubmissionStatus, TestCaseSpec,
+    TestRunOutcome,
 };
 
 /// Maksymalny rozmiar komunikatów kompilatora zapisywanych w bazie (16 KiB).
@@ -242,13 +243,18 @@ pub(crate) fn sanitize_for_pg_text(s: &str) -> String {
     }
 }
 
-/// Kompiluje przesłane zgłoszenie wewnątrz `isolate`:
-/// - `EvalMode::CppIo`: `g++ -O2 -std=c++20 main.cpp -o main`
+/// Kompiluje (lub sprawdza składnię w przypadku Python 3) przesłane zgłoszenie wewnątrz `isolate`:
 /// - `EvalMode::CUnit`: `gcc -O1 -g -std=c17 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer solution.c harness.c -o main`
+/// - `EvalMode::CppIo`:
+///   - `Language::Cpp20`: `g++ -O2 -std=c++20 main.cpp -o main`
+///   - `Language::Cpp17`: `g++ -O2 -std=c++17 main.cpp -o main`
+///   - `Language::C17`: `gcc -O2 -std=c17 main.c -o main -lm`
+///   - `Language::Python3`: `python3 -m py_compile main.py`
 pub async fn compile_submission(
     config: &Config,
     submission_id: i64,
     eval_mode: EvalMode,
+    language: Language,
     harness_rel_path: Option<&str>,
     source_code: &str,
 ) -> Result<CompilationOutcome> {
@@ -256,22 +262,66 @@ pub async fn compile_submission(
         IsolateSession::init(&config.isolate_bin, config.worker_box_id, submission_id).await?;
 
     let mut compiler_cmd: Vec<String> = Vec::new();
+    let is_interpreted = eval_mode == EvalMode::CppIo && language == Language::Python3;
 
     match eval_mode {
-        EvalMode::CppIo => {
-            fs::write(compile_session.box_dir.join("main.cpp"), source_code.as_bytes())
-                .await
-                .context("Nie udało się zapisać main.cpp w piaskownicy")?;
+        EvalMode::CppIo => match language {
+            Language::Cpp20 => {
+                fs::write(compile_session.box_dir.join("main.cpp"), source_code.as_bytes())
+                    .await
+                    .context("Nie udało się zapisać main.cpp w piaskownicy")?;
 
-            compiler_cmd.extend([
-                "/usr/bin/g++".to_string(),
-                "-O2".to_string(),
-                "-std=c++20".to_string(),
-                "main.cpp".to_string(),
-                "-o".to_string(),
-                "main".to_string(),
-            ]);
-        }
+                compiler_cmd.extend([
+                    "/usr/bin/g++".to_string(),
+                    "-O2".to_string(),
+                    "-std=c++20".to_string(),
+                    "main.cpp".to_string(),
+                    "-o".to_string(),
+                    "main".to_string(),
+                ]);
+            }
+            Language::Cpp17 => {
+                fs::write(compile_session.box_dir.join("main.cpp"), source_code.as_bytes())
+                    .await
+                    .context("Nie udało się zapisać main.cpp w piaskownicy")?;
+
+                compiler_cmd.extend([
+                    "/usr/bin/g++".to_string(),
+                    "-O2".to_string(),
+                    "-std=c++17".to_string(),
+                    "main.cpp".to_string(),
+                    "-o".to_string(),
+                    "main".to_string(),
+                ]);
+            }
+            Language::C17 => {
+                fs::write(compile_session.box_dir.join("main.c"), source_code.as_bytes())
+                    .await
+                    .context("Nie udało się zapisać main.c w piaskownicy")?;
+
+                compiler_cmd.extend([
+                    "/usr/bin/gcc".to_string(),
+                    "-O2".to_string(),
+                    "-std=c17".to_string(),
+                    "main.c".to_string(),
+                    "-o".to_string(),
+                    "main".to_string(),
+                    "-lm".to_string(),
+                ]);
+            }
+            Language::Python3 => {
+                fs::write(compile_session.box_dir.join("main.py"), source_code.as_bytes())
+                    .await
+                    .context("Nie udało się zapisać main.py w piaskownicy")?;
+
+                compiler_cmd.extend([
+                    "/usr/bin/python3".to_string(),
+                    "-m".to_string(),
+                    "py_compile".to_string(),
+                    "main.py".to_string(),
+                ]);
+            }
+        },
         EvalMode::CUnit => {
             let rel = harness_rel_path
                 .context("Zadanie w trybie `c_unit` wymaga ustawionego `harness_path`")?;
@@ -394,24 +444,28 @@ pub async fn compile_submission(
         });
     }
 
-    let max_bin_bytes = (config.compile_fsize_kb as usize) * 1024;
-    let compiled_binary = match read_sandbox_regular_file_bounded(
-        &compile_session.box_dir.join("main"),
-        max_bin_bytes,
-    )
-    .await?
-    {
-        BoundedFileRead::Complete(bytes) => bytes,
-        BoundedFileRead::ExceededLimit(_) => {
-            compile_session.cleanup().await;
-            return Ok(CompilationOutcome::CompilationError {
-                compiler_output: "Plik wynikowy kompilacji przekroczył dopuszczalny rozmiar."
-                    .to_string(),
-            });
-        }
-        BoundedFileRead::MissingOrIrregular => {
-            compile_session.cleanup().await;
-            bail!("Kompilacja zwróciła kod 0, ale plik regularny `main` nie istnieje");
+    let compiled_binary = if is_interpreted {
+        source_code.as_bytes().to_vec()
+    } else {
+        let max_bin_bytes = (config.compile_fsize_kb as usize) * 1024;
+        match read_sandbox_regular_file_bounded(
+            &compile_session.box_dir.join("main"),
+            max_bin_bytes,
+        )
+        .await?
+        {
+            BoundedFileRead::Complete(bytes) => bytes,
+            BoundedFileRead::ExceededLimit(_) => {
+                compile_session.cleanup().await;
+                return Ok(CompilationOutcome::CompilationError {
+                    compiler_output: "Plik wynikowy kompilacji przekroczył dopuszczalny rozmiar."
+                        .to_string(),
+                });
+            }
+            BoundedFileRead::MissingOrIrregular => {
+                compile_session.cleanup().await;
+                bail!("Kompilacja zwróciła kod 0, ale plik regularny `main` nie istnieje");
+            }
         }
     };
 
@@ -594,6 +648,7 @@ pub async fn run_single_test(
     config: &Config,
     submission_id: i64,
     eval_mode: EvalMode,
+    language: Language,
     compiled_binary: &[u8],
     compiled_checker: Option<&[u8]>,
     limits: ProblemLimits,
@@ -628,13 +683,20 @@ pub async fn run_single_test(
     let mut run_session =
         IsolateSession::init(&config.isolate_bin, config.worker_box_id, submission_id).await?;
 
-    let bin_path = run_session.box_dir.join("main");
-    fs::write(&bin_path, compiled_binary)
-        .await
-        .context("Nie udało się skopiować binarki `main` do piaskownicy wykonawczej")?;
-    fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
-        .await
-        .context("Nie udało się nadać uprawnień +x binarce `main`")?;
+    let is_python = eval_mode == EvalMode::CppIo && language == Language::Python3;
+    if is_python {
+        fs::write(run_session.box_dir.join("main.py"), compiled_binary)
+            .await
+            .context("Nie udało się zapisać skryptu `main.py` w piaskownicy wykonawczej")?;
+    } else {
+        let bin_path = run_session.box_dir.join("main");
+        fs::write(&bin_path, compiled_binary)
+            .await
+            .context("Nie udało się skopiować binarki `main` do piaskownicy wykonawczej")?;
+        fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
+            .await
+            .context("Nie udało się nadać uprawnień +x binarce `main`")?;
+    }
 
     fs::write(run_session.box_dir.join("input.in"), &input_bytes)
         .await
@@ -672,9 +734,20 @@ pub async fn run_single_test(
         );
     }
 
-    run_args.push("--run".to_string());
-    run_args.push("--".to_string());
-    run_args.push("./main".to_string());
+    if is_python {
+        run_args.push("--env=PYTHONIOENCODING=utf-8".to_string());
+        run_args.push("--env=HOME=/box".to_string());
+        run_args.push("--run".to_string());
+        run_args.push("--".to_string());
+        run_args.push("/usr/bin/python3".to_string());
+        run_args.push("-I".to_string());
+        run_args.push("-B".to_string());
+        run_args.push("main.py".to_string());
+    } else {
+        run_args.push("--run".to_string());
+        run_args.push("--".to_string());
+        run_args.push("./main".to_string());
+    }
 
     let host_run_timeout =
         Duration::from_secs_f64(wall_time_limit_sec + config.run_extra_time_sec + 5.0);
@@ -774,7 +847,18 @@ pub async fn run_single_test(
             MAX_SANITIZER_STDERR_BYTES,
         )
         .await?;
-        let diag = extract_sanitizer_diagnostic(&stderr_txt);
+        let diag = extract_sanitizer_diagnostic(&stderr_txt).or_else(|| {
+            if is_python {
+                stderr_txt
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(|line| sanitize_for_pg_text(&truncate_chars(line, 240)))
+            } else {
+                None
+            }
+        });
         run_session.cleanup().await;
         return Ok(TestRunOutcome {
             status: SubmissionStatus::RuntimeError,
@@ -1215,7 +1299,7 @@ mod tests {
             include_dir: PathBuf::from("./include"),
             frontend_dist_dir: PathBuf::from("./frontend/dist"),
             worker_box_id: 1,
-            admin_token: None,
+            cookie_secure: false,
             compile_time_limit_sec: 10.0,
             compile_wall_time_limit_sec: 15.0,
             compile_cg_mem_kb: 524_288,

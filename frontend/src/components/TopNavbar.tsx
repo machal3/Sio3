@@ -1,26 +1,28 @@
-import { AdminAccess } from "./AdminAccess";
-import { ChevronDown, Moon, Sun, UsersRound } from "lucide-react";
+import { AccountAccess } from "./AccountAccess";
+import { AlertTriangle, ChevronDown, Moon, Sun } from "lucide-react";
 import { Link, matchPath, NavLink, useLocation, useNavigate } from "react-router-dom";
 import type { ThemeMode } from "../storage";
-import type { GroupSummary, HealthResponse } from "../types";
+import type { CurrentUser, GroupSummary, HealthResponse } from "../types";
 
 interface TopNavbarProps {
   groups: GroupSummary[];
   tasksPath?: string;
   submitPath: string;
+  submissionsPath: string;
   admin: boolean;
-  onAdminChange: (value: boolean) => void;
+  user: CurrentUser | null;
+  onUserChange: (user: CurrentUser | null) => void;
   health: HealthResponse | null;
   healthError: boolean;
   theme: ThemeMode;
   onToggleTheme: () => void;
 }
 
-function tabClass(active: boolean) {
-  return `relative flex h-full flex-1 items-center justify-center px-3 text-sm font-medium transition-colors sm:flex-none ${
+function navItemClass(active: boolean) {
+  return `relative flex h-full flex-1 items-center justify-center px-3.5 text-[13px] font-medium transition-colors sm:flex-none ${
     active
-      ? "text-sky-600 after:absolute after:inset-x-2 after:bottom-0 after:h-0.5 after:rounded-full after:bg-sky-600 dark:text-sky-400"
-      : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+      ? "text-ink after:absolute after:inset-x-2.5 after:bottom-0 after:h-[2px] after:bg-ink"
+      : "text-ink-muted hover:text-ink"
   }`;
 }
 
@@ -29,131 +31,240 @@ export function TopNavbar({
   groups,
   tasksPath,
   submitPath,
-  onAdminChange,
+  submissionsPath,
+  user,
+  onUserChange,
   health,
   healthError,
   theme,
   onToggleTheme,
 }: TopNavbarProps) {
-  const { pathname, search } = useLocation();
+  const { pathname } = useLocation();
   const navigate = useNavigate();
+
   const isEditor = Boolean(
-    matchPath("/groups/:slug/problems/:id/submit", pathname) || matchPath("/problems/:id/submit", pathname)
+    matchPath("/groups/:slug/problems/:id/submit", pathname) ||
+      matchPath("/problems/:id/submit", pathname)
   );
   const isSubmitIndex = Boolean(matchPath(submitPath, pathname));
-  const isSubmissionsActive = pathname.startsWith("/submissions");
-  const groupValue = pathname === "/new-group" ? pathname : tasksPath ?? "";
-  const groupLabel = groupValue === "/new-group"
-    ? "Nowa grupa"
-    : groups.find(group => `/groups/${encodeURIComponent(group.slug)}` === groupValue)?.name;
+  const isSubmissionsActive =
+    pathname.startsWith("/submissions") ||
+    Boolean(matchPath("/groups/:slug/submissions", pathname));
+  const isMembersActive = Boolean(matchPath("/groups/:slug/members", pathname));
+  const isSettingsActive = Boolean(
+    matchPath("/groups/:slug/settings", pathname)
+  );
+  const isUsersActive = pathname === "/users";
+  // Ćwiczeniowiec zarządza tylko własnymi grupami, admin wszystkimi.
+  const activeGroup = groups.find(
+    (g) => `/groups/${encodeURIComponent(g.slug)}` === tasksPath
+  );
+  const canManageGroup =
+    !!user && (user.is_admin || activeGroup?.owner_id === user.id);
+  const isNewGroup = pathname === "/new-group";
+  const isTasksActive =
+    !isEditor &&
+    !isSubmitIndex &&
+    !isSubmissionsActive &&
+    !isMembersActive &&
+    !isSettingsActive &&
+    !isUsersActive &&
+    !isNewGroup;
 
-  const isOnline = !healthError && health?.status === "ok";
+  const groupValue = isNewGroup ? pathname : tasksPath ?? "";
+  const groupLabel =
+    groupValue === "/new-group"
+      ? "Nowa grupa"
+      : groups.find(
+          (group) => `/groups/${encodeURIComponent(group.slug)}` === groupValue
+        )?.name;
+
   const isDegraded = !healthError && health !== null && health.status !== "ok";
+  const showHealthAlert = healthError || isDegraded;
 
   return (
-    <header className="sticky top-0 z-40 h-24 border-b border-zinc-200 bg-white/95 backdrop-blur-sm sm:h-14 dark:border-zinc-800 dark:bg-zinc-950/95">
-      <div className="mx-auto grid h-full w-full grid-cols-[auto_minmax(0,1fr)_auto] grid-rows-[3.25rem_1fr] items-center gap-x-3 px-3 sm:flex sm:gap-4 sm:px-4 lg:px-6">
-        <Link
-          to="/"
-          className="flex items-center gap-2.5 text-zinc-900 transition-opacity hover:opacity-90 dark:text-zinc-100"
-        >
-          <span className="flex h-7 w-7 items-center justify-center rounded-md bg-sky-600 font-mono text-xs font-bold text-white">
-            PW
-          </span>
-          <span className="hidden text-sm font-semibold tracking-tight sm:inline">PW Judge</span>
-        </Link>
+    <header className="sticky top-0 z-40 border-b border-line bg-surface/92 backdrop-blur-md">
+      <div className="mx-auto grid w-full max-w-6xl grid-cols-[auto_minmax(0,1fr)_auto] grid-rows-[3rem_2.25rem] items-center gap-x-2 px-4 sm:flex sm:h-13 sm:gap-3 sm:px-6">
+        <div className="flex min-w-0 items-center gap-2">
+          <Link
+            to="/"
+            className="group flex shrink-0 items-center gap-2 text-ink transition-opacity hover:opacity-85"
+          >
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              className="size-5 shrink-0 text-ink"
+              fill="none"
+            >
+              <rect
+                x="2"
+                y="2"
+                width="20"
+                height="20"
+                rx="3"
+                stroke="currentColor"
+                strokeWidth="1.75"
+              />
+              <path
+                d="M7.5 8.5L11 12L7.5 15.5M12.5 15.5H16.5"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <span className="text-sm font-semibold tracking-tight">
+              Sio3
+            </span>
+          </Link>
 
-        <div className="group relative min-w-0 sm:w-40 lg:w-56">
-          <UsersRound
+          <span
             aria-hidden="true"
-            className="pointer-events-none absolute left-2.5 top-1/2 hidden size-4 -translate-y-1/2 text-zinc-500 group-focus-within:text-sky-600 min-[380px]:block dark:text-zinc-400 dark:group-focus-within:text-sky-400"
-          />
+            className="select-none text-line-strong font-light text-base"
+          >
+            /
+          </span>
+        </div>
+
+        <div className="relative min-w-0 max-w-56">
           <select
             aria-label="Wybierz grupę"
             title={groupLabel}
-            className="block h-9 w-full cursor-pointer appearance-none truncate rounded-lg border border-zinc-200 bg-zinc-100/80 pl-2.5 pr-7 text-sm font-medium text-zinc-800 transition-colors hover:border-zinc-300 hover:bg-zinc-200/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 motion-reduce:transition-none min-[380px]:pl-8 dark:scheme-dark dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:border-zinc-700 dark:hover:bg-zinc-800 dark:focus-visible:outline-sky-400"
+            className="block h-8 w-full cursor-pointer appearance-none truncate rounded-md border border-transparent bg-subtle/75 pl-2.5 pr-7 text-[13px] font-medium text-ink transition-colors hover:border-line hover:bg-subtle focus-visible:border-accent focus-visible:outline-none"
             value={groupValue}
-            onChange={event => {
+            onChange={(event) => {
               const next = event.target.value;
-              navigate((isEditor || isSubmitIndex) && next !== "/new-group" ? `${next}/submit` : next);
+              if (next.startsWith("/groups/")) {
+                if (isMembersActive) {
+                  navigate(`${next}/members`);
+                  return;
+                }
+                if (isSettingsActive) {
+                  navigate(`${next}/settings`);
+                  return;
+                }
+                if (!admin && (isEditor || isSubmitIndex)) {
+                  navigate(`${next}/submit`);
+                  return;
+                }
+                if (!admin && isSubmissionsActive) {
+                  navigate(`${next}/submissions`);
+                  return;
+                }
+              }
+              navigate(next);
             }}
           >
-            <option value="" disabled>Wybierz grupę</option>
-            {groups.map(group => <option key={group.id} value={`/groups/${encodeURIComponent(group.slug)}`}>{group.name}</option>)}
-            {admin && <option value="/new-group">+ Nowa grupa</option>}
+            <option value="" disabled>
+              Wybierz grupę
+            </option>
+            {groups.map((group) => (
+              <option
+                key={group.id}
+                value={`/groups/${encodeURIComponent(group.slug)}`}
+              >
+                {group.name}
+              </option>
+            ))}
+            {admin && <option value="/new-group">+ Nowa grupa…</option>}
           </select>
           <ChevronDown
             aria-hidden="true"
-            className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-zinc-500 dark:text-zinc-400"
+            className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-ink-muted"
           />
         </div>
 
-        <nav className="col-span-3 row-start-2 flex h-full items-center border-t border-zinc-200 sm:border-0 dark:border-zinc-800" aria-label="Główna nawigacja">
-          <NavLink to={tasksPath ?? "/problems"} end className={({ isActive }) => tabClass(isActive)}>
+        <nav
+          className="col-span-3 row-start-2 flex h-full items-center border-t border-line sm:ml-2 sm:border-0"
+          aria-label="Główna nawigacja"
+        >
+          <NavLink
+            to={tasksPath ?? "/problems"}
+            end
+            className={() => navItemClass(isTasksActive)}
+          >
             Zadania
           </NavLink>
-          <NavLink to={isSubmitIndex ? submitPath + search : submitPath} end className={({ isActive }) => tabClass(isActive || isEditor)}>
-            Wyślij
-          </NavLink>
-          <Link to="/submissions" aria-current={isSubmissionsActive ? "true" : undefined} className={tabClass(isSubmissionsActive)}>
-            Zgłoszenia
-          </Link>
+          {admin ? (
+            <>
+              {tasksPath && canManageGroup && (
+                <>
+                  <Link
+                    to={`${tasksPath}/members`}
+                    aria-current={isMembersActive ? "page" : undefined}
+                    className={navItemClass(isMembersActive)}
+                  >
+                    Członkowie
+                  </Link>
+                  <Link
+                    to={`${tasksPath}/settings`}
+                    aria-current={isSettingsActive ? "page" : undefined}
+                    className={navItemClass(isSettingsActive)}
+                  >
+                    Ustawienia
+                  </Link>
+                </>
+              )}
+              {user?.is_admin && (
+                <Link
+                  to="/users"
+                  aria-current={isUsersActive ? "page" : undefined}
+                  className={navItemClass(isUsersActive)}
+                >
+                  Użytkownicy
+                </Link>
+              )}
+            </>
+          ) : (
+            <>
+              <NavLink
+                to={submitPath}
+                end
+                className={({ isActive }) => navItemClass(isActive || isEditor)}
+              >
+                Wyślij
+              </NavLink>
+              <Link
+                to={submissionsPath}
+                aria-current={isSubmissionsActive ? "page" : undefined}
+                className={navItemClass(isSubmissionsActive)}
+              >
+                Zgłoszenia
+              </Link>
+            </>
+          )}
         </nav>
 
-        <div className="col-start-3 row-start-1 ml-auto flex shrink-0 items-center gap-2.5">
-          <AdminAccess active={admin} onChange={onAdminChange} />
-          <div
-            className={`hidden md:inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-xs font-medium ${
-              isOnline
-                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                : isDegraded
-                ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-                : "border-zinc-300 bg-zinc-100 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400"
-            }`}
-            title={
-              health
-                ? `PostgreSQL: ${health.checks.postgres}, Redis: ${health.checks.redis}`
-                : "Sprawdzanie statusu usługi..."
-            }
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                isOnline
-                  ? "bg-emerald-500"
-                  : isDegraded
-                  ? "bg-amber-500 animate-pulse"
-                  : healthError
-                  ? "bg-red-500"
-                  : "bg-zinc-400"
-              }`}
-            />
-            <span>
-              {isOnline
-                ? "Judge Online"
-                : isDegraded
-                ? "Judge Degraded"
-                : healthError
-                ? "Judge Offline"
-                : "Łączenie..."}
-            </span>
-          </div>
+        <div className="col-start-3 row-start-1 ml-auto flex shrink-0 items-center gap-1.5">
+          {showHealthAlert && (
+            <div
+              className="inline-flex items-center gap-1.5 rounded border border-amber-700/30 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-900 dark:border-amber-400/30 dark:text-amber-300"
+              title={
+                health
+                  ? `PostgreSQL: ${health.checks.postgres}, Redis: ${health.checks.redis}`
+                  : "Brak połączenia z serwerem"
+              }
+            >
+              <AlertTriangle className="size-3.5 shrink-0" />
+              <span className="hidden md:inline">
+                {healthError ? "Brak połączenia" : "Ograniczona dostępność"}
+              </span>
+            </div>
+          )}
+
+          <AccountAccess user={user} onChange={onUserChange} />
 
           <button
             type="button"
             onClick={onToggleTheme}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-100/80 px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-200/70 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 cursor-pointer transition-colors"
+            title={theme === "dark" ? "Przełącz na jasny motyw" : "Przełącz na ciemny motyw"}
             aria-label="Przełącz motyw jasny/ciemny"
+            className="inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-subtle hover:text-ink"
           >
             {theme === "dark" ? (
-              <>
-                <Sun className="h-3.5 w-3.5 text-amber-400" />
-                <span className="hidden sm:inline">Jasny</span>
-              </>
+              <Sun className="size-4" />
             ) : (
-              <>
-                <Moon className="h-3.5 w-3.5 text-zinc-600" />
-                <span className="hidden sm:inline">Ciemny</span>
-              </>
+              <Moon className="size-4" />
             )}
           </button>
         </div>
