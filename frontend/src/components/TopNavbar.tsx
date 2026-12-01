@@ -1,5 +1,5 @@
 import { AccountAccess } from "./AccountAccess";
-import { AlertTriangle, ChevronDown, Moon, Sun } from "lucide-react";
+import { AlertTriangle, BookOpen, ChevronDown, Moon, Sun } from "lucide-react";
 import { Link, matchPath, NavLink, useLocation, useNavigate } from "react-router-dom";
 import type { ThemeMode } from "../storage";
 import type { CurrentUser, GroupSummary, HealthResponse } from "../types";
@@ -50,11 +50,13 @@ export function TopNavbar({
   const isSubmissionsActive =
     pathname.startsWith("/submissions") ||
     Boolean(matchPath("/groups/:slug/submissions", pathname));
+  const isRankingActive = Boolean(matchPath("/groups/:slug/ranking", pathname));
   const isMembersActive = Boolean(matchPath("/groups/:slug/members", pathname));
   const isSettingsActive = Boolean(
     matchPath("/groups/:slug/settings", pathname)
   );
   const isUsersActive = pathname === "/users";
+  const isBankActive = pathname === "/bank" || pathname.startsWith("/bank/");
   // Ćwiczeniowiec zarządza tylko własnymi grupami, admin wszystkimi.
   const activeGroup = groups.find(
     (g) => `/groups/${encodeURIComponent(g.slug)}` === tasksPath
@@ -66,10 +68,12 @@ export function TopNavbar({
     !isEditor &&
     !isSubmitIndex &&
     !isSubmissionsActive &&
+    !isRankingActive &&
     !isMembersActive &&
     !isSettingsActive &&
     !isUsersActive &&
-    !isNewGroup;
+    !isNewGroup &&
+    !isBankActive;
 
   const groupValue = isNewGroup ? pathname : tasksPath ?? "";
   const groupLabel =
@@ -135,6 +139,10 @@ export function TopNavbar({
             onChange={(event) => {
               const next = event.target.value;
               if (next.startsWith("/groups/")) {
+                if (isRankingActive) {
+                  navigate(`${next}/ranking`);
+                  return;
+                }
                 if (isMembersActive) {
                   navigate(`${next}/members`);
                   return;
@@ -175,7 +183,7 @@ export function TopNavbar({
         </div>
 
         <nav
-          className="col-span-3 row-start-2 flex h-full items-center border-t border-line sm:ml-2 sm:border-0"
+          className="col-span-3 row-start-2 flex h-full items-center overflow-x-auto border-t border-line sm:ml-2 sm:border-0"
           aria-label="Główna nawigacja"
         >
           <NavLink
@@ -185,6 +193,11 @@ export function TopNavbar({
           >
             Zadania
           </NavLink>
+          {tasksPath && (
+            <NavLink to={`${tasksPath}/ranking`} className={({ isActive }) => navItemClass(isActive)}>
+              Ranking
+            </NavLink>
+          )}
           {admin ? (
             <>
               {tasksPath && canManageGroup && (
@@ -250,6 +263,24 @@ export function TopNavbar({
                 {healthError ? "Brak połączenia" : "Ograniczona dostępność"}
               </span>
             </div>
+          )}
+
+          {admin && (
+            <Link
+              to="/bank"
+              aria-current={isBankActive ? "page" : undefined}
+              title="Baza zadań — Twoje zadania prywatne i wspólna baza publiczna"
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors ${
+                isBankActive
+                  ? "border-ink bg-ink text-canvas"
+                  : "border-line bg-surface text-ink hover:border-line-strong hover:bg-subtle"
+              }`}
+            >
+              <BookOpen className="size-3.5 shrink-0" />
+              <span>
+                Baza<span className="hidden sm:inline"> zadań</span>
+              </span>
+            </Link>
           )}
 
           <AccountAccess user={user} onChange={onUserChange} />

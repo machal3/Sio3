@@ -1,0 +1,95 @@
+.group-ranking-viewport {
+  --ranking-place-width: 2.5rem;
+  --ranking-nick-width: 6rem;
+  --ranking-total-width: 4.5rem;
+  --ranking-task-width: 8.5rem;
+  --ranking-fixed-width: calc(
+    var(--ranking-place-width) + var(--ranking-nick-width) + var(--ranking-total-width)
+  );
+}
+
+.group-ranking-table {
+  width: calc(var(--ranking-fixed-width) + var(--ranking-task-count) * var(--ranking-task-width));
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+  text-align: center;
+}
+
+@media (min-width: 640px) {
+  .group-ranking-viewport {
+    --ranking-place-width: 4rem;
+    --ranking-nick-width: 10rem;
+    --ranking-total-width: 6rem;
+  }
+}
+
+.group-ranking-table .ranking-place-col {
+  width: var(--ranking-place-width);
+}
+
+.group-ranking-table .ranking-nick-col {
+  width: var(--ranking-nick-width);
+}
+
+.group-ranking-table .ranking-total-col {
+  width: var(--ranking-total-width);
+}
+
+.group-ranking-table :is(th, td) {
+  background-color: var(--ranking-row-bg);
+  padding: 0.55rem 0.5rem;
+  vertical-align: middle;
+}
+
+.group-ranking-table thead {
+  --ranking-row-bg: var(--pw-code-bg);
+}
+
+.group-ranking-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  vertical-align: middle;
+  border-bottom: 1px solid var(--pw-line);
+}
+
+.group-ranking-table tbody tr {
+  --ranking-row-bg: var(--pw-surface);
+}
+
+.group-ranking-table tbody tr:hover {
+  --ranking-row-bg: var(--pw-subtle);
+}
+
+.group-ranking-table tbody tr + tr > * {
+  border-top: 1px solid var(--pw-line);
+}
+
+.group-ranking-table tr > :nth-child(n + 5) {
+  border-left: 1px solid var(--pw-line);
+}
+
+.group-ranking-table :is(.ranking-place, .ranking-nick, .ranking-total) {
+  position: sticky;
+  z-index: 1;
+}
+
+.group-ranking-table thead :is(.ranking-place, .ranking-nick, .ranking-total) {
+  z-index: 3;
+}
+
+.group-ranking-table .ranking-place {
+  left: 0;
+}
+
+.group-ranking-table .ranking-nick {
+  left: var(--ranking-place-width);
+}
+
+.group-ranking-table .ranking-total {
+  left: calc(var(--ranking-place-width) + var(--ranking-nick-width));
+  border-right: 1px solid var(--pw-line);
+  box-shadow: 6px 0 8px -8px var(--pw-ink-muted);
+  overflow-wrap: anywhere;
+}

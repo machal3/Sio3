@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, Navigate, Route, Routes, useMatch, useNavigate } from "react-router-dom";
-import { fetchGroups, fetchHealth } from "./api";
+import { clearGroupCache, fetchGroups, fetchHealth } from "./api";
 import { GroupForm } from "./components/GroupForms";
 import { TopNavbar } from "./components/TopNavbar";
 import { solutionPath } from "./navigation";
 import { GroupRoute } from "./pages/GroupsPage";
+import {
+  BankEditProblemRoute,
+  BankProblemPreviewPage,
+  BankProblemTestsRoute,
+  NewBankProblemPage,
+  ProblemBankPage,
+} from "./pages/ProblemBankPage";
 import { ProblemPage } from "./pages/ProblemPage";
 import { SubmissionDetailPage } from "./pages/SubmissionDetailPage";
 import { SubmissionPanel } from "./pages/SubmissionPanel";
@@ -24,6 +31,7 @@ export function App() {
   const admin = !!user && (user.is_admin || user.is_instructor);
   const changeUser = useCallback((next: CurrentUser | null) => {
     setStorageUser(next?.id ?? null);
+    clearGroupCache();
     setUser(next);
   }, []);
   const navigate = useNavigate();
@@ -115,9 +123,14 @@ export function App() {
     <div className="mx-auto w-full max-w-6xl px-4 py-12 sm:px-6" role="status">
       <p className="text-sm text-ink-muted">{groupsStatus}</p>
       {admin && groupsStatus === "Brak dostępnych grup." && (
-        <Link to="/new-group" className="btn-primary mt-4">
-          Utwórz pierwszą grupę
-        </Link>
+        <div className="mt-4 flex flex-wrap items-center gap-2.5">
+          <Link to="/new-group" className="btn-primary">
+            Utwórz pierwszą grupę
+          </Link>
+          <Link to="/bank" className="btn-secondary">
+            Otwórz bazę zadań
+          </Link>
+        </div>
       )}
     </div>
   );
@@ -147,6 +160,42 @@ export function App() {
               element={<UsersAdminPage currentUserId={user.id} />}
             />
           )}
+          {admin && user && (
+            <>
+              <Route
+                path="/bank"
+                element={
+                  <ProblemBankPage
+                    user={user}
+                    groups={groups}
+                    onGroupsChanged={() => setRevision((v) => v + 1)}
+                  />
+                }
+              />
+              <Route path="/bank/new" element={<NewBankProblemPage />} />
+              <Route
+                path="/bank/problems/:id"
+                element={
+                  <BankProblemPreviewPage
+                    user={user}
+                    onGroupsChanged={() => setRevision((v) => v + 1)}
+                  />
+                }
+              />
+              <Route
+                path="/bank/problems/:id/edit"
+                element={
+                  <BankEditProblemRoute
+                    onSaved={() => setRevision((v) => v + 1)}
+                  />
+                }
+              />
+              <Route
+                path="/bank/problems/:id/tests"
+                element={<BankProblemTestsRoute />}
+              />
+            </>
+          )}
           {admin && (
             <Route
               path="/new-group"
@@ -168,6 +217,7 @@ export function App() {
               }
             />
           )}
+          <Route path="/groups/:slug/ranking" element={<GroupRoute admin={admin} theme={theme} tab="ranking" />} />
           <Route
             path="/groups/:slug"
             element={
@@ -242,6 +292,7 @@ export function App() {
             element={
               <GroupRoute
                 admin={admin}
+                user={user}
                 theme={theme}
                 onGroupsChanged={() => setRevision((v) => v + 1)}
               />
@@ -289,8 +340,14 @@ export function App() {
               )
             }
           />
-          <Route path="/problems" element={tasksLanding} />
-          <Route path="/problems/:id" element={<ProblemPage admin={admin} />} />
+          <Route
+            path="/problems"
+            element={admin ? <Navigate replace to="/bank" /> : tasksLanding}
+          />
+          <Route
+            path="/problems/:id"
+            element={<ProblemPage admin={admin} user={user} />}
+          />
           <Route
             path="/problems/:id/submit"
             element={

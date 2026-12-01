@@ -1,4 +1,4 @@
-import type { TestResult, VerdictStatus } from "../types";
+import type { VerdictStatus } from "../types";
 
 interface VerdictBadgeProps {
   status: VerdictStatus;
@@ -96,31 +96,6 @@ export function getVerdictMeta(status: VerdictStatus): VerdictMeta {
         dotColor: "bg-ink-muted",
       };
   }
-}
-
-export function formatHeadlineVerdict(
-  status: VerdictStatus,
-  tests: TestResult[]
-): string {
-  const meta = getVerdictMeta(status);
-  if (status === "OK") {
-    return "Zaakceptowano";
-  }
-  if (status === "CE") {
-    return "Błąd kompilacji";
-  }
-  if (status === "PENDING" || status === "QUEUED") {
-    return "Oczekuje w kolejce…";
-  }
-  if (status === "RUNNING") {
-    return "Wykonywanie testów…";
-  }
-
-  const firstFailed = tests.find((t) => t.status !== "OK");
-  if (firstFailed) {
-    return `${meta.label} · test #${firstFailed.ordinal}`;
-  }
-  return meta.label;
 }
 
 export function VerdictBadge({

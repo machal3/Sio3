@@ -4,6 +4,7 @@ mod auth;
 mod config;
 mod db;
 mod group_members;
+mod ranking;
 mod models;
 mod queue;
 mod sandbox;
@@ -70,6 +71,13 @@ async fn main() -> Result<()> {
     let worker_metrics = WorkerMetrics::new(config.worker_min_count, config.worker_max_count);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    sandbox::remove_stale_work_roots();
+    // Budujemy PCH od razu, żeby pierwsze zgłoszenie C++ nie czekało na nie kilku sekund.
+    tokio::spawn(async {
+        sandbox::stdcpp_pch_dir("-std=c++20").await;
+        sandbox::stdcpp_pch_dir("-std=c++17").await;
+    });
 
     let worker_pool_handle = tokio::spawn(worker::run_worker_pool(
         config.clone(),

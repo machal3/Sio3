@@ -295,6 +295,26 @@ pub struct ProblemSummaryDto {
     pub max_points: i32,
 }
 
+/// Wiersz bazy zadań ćwiczeniowca / administratora (`GET /api/admin/problems`).
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct BankProblemDto {
+    pub id: i32,
+    pub slug: String,
+    pub title: String,
+    pub eval_mode: String,
+    pub has_custom_checker: bool,
+    pub time_limit_ms: i32,
+    pub memory_limit_kb: i32,
+    pub test_count: i64,
+    pub max_points: i32,
+    pub owner_id: Option<i32>,
+    pub owner_username: Option<String>,
+    pub is_shared: bool,
+    pub can_edit: bool,
+    pub group_count: i64,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Publiczna metadana przypadku testowego.
 #[derive(Debug, Serialize)]
 pub struct ProblemTestCaseInfoDto {
@@ -375,6 +395,8 @@ pub struct GroupProblemDto {
     pub due_date: Option<NaiveDate>,
     pub max_submissions_per_user: Option<i32>,
     pub allowed_languages: Option<Vec<String>>,
+    pub is_shared: bool,
+    pub can_edit: bool,
     pub user_submission_count: i64,
     pub user_solved: bool,
     pub user_last_status: Option<String>,
@@ -526,6 +548,12 @@ pub struct UpdateTestGroup {
     pub id: i64,
     pub name: String,
     pub points: i32,
+}
+
+/// Payload `PATCH /api/admin/problems/:problem_id/visibility`.
+#[derive(Debug, Deserialize)]
+pub struct SetProblemVisibilityRequest {
+    pub is_shared: bool,
 }
 
 /// Odpowiedź `POST /api/admin/problems/:problem_id/rejudge`.

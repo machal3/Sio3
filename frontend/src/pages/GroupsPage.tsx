@@ -3,7 +3,7 @@ import {
   ArrowUp,
   Calendar,
   Check,
-  Code2,
+  Send,
   FolderPlus,
   Lock,
   MoreHorizontal,
@@ -34,6 +34,7 @@ import {
   deleteProblemPermanently,
   detachProblemFromGroup,
   fetchGroup,
+  peekGroup,
   rejudgeProblem,
   renameGroupTaskCategory,
   reorderGroupTaskCategories,
@@ -57,11 +58,17 @@ import {
   setLastProblemId,
   type ThemeMode,
 } from "../storage";
-import type { GroupDetail, GroupProblem, GroupTaskCategory } from "../types";
+import type {
+  CurrentUser,
+  GroupDetail,
+  GroupProblem,
+  GroupTaskCategory,
+} from "../types";
 import { ProblemPage } from "./ProblemPage";
 import { ProblemTestsPage } from "./ProblemTestsPage";
 import { EditProblemPage } from "./EditProblemPage";
 import { BackLink } from "../components/BackLink";
+import { GroupRankingPage } from "./GroupRankingPage";
 import { SubmissionPanel } from "./SubmissionPanel";
 
 function submissionQuotaMeta(
@@ -72,8 +79,7 @@ function submissionQuotaMeta(
     return {
       label: `${count}/∞`,
       title: `Liczba zgłoszeń: ${count} (bez limitu)`,
-      classes:
-        "border-line bg-code-bg text-ink-soft",
+      classes: "border-line bg-code-bg text-ink-soft",
     };
   }
 
@@ -122,15 +128,17 @@ const displayDate = new Intl.DateTimeFormat("pl-PL", {
   month: "short",
 });
 
-type GroupTab = "tasks" | "submit" | "members" | "settings" | "new-problem" | "tests" | "edit";
+type GroupTab = "ranking" | "tasks" | "submit" | "members" | "settings" | "new-problem" | "tests" | "edit";
 
 export function GroupRoute({
   admin,
+  user,
   theme,
   tab = "tasks",
   onGroupsChanged,
 }: {
   admin: boolean;
+  user?: CurrentUser | null;
   theme: ThemeMode;
   tab?: GroupTab;
   onGroupsChanged?: () => void;
@@ -142,6 +150,7 @@ export function GroupRoute({
       slug={slug}
       problemId={id}
       admin={admin}
+      user={user}
       theme={theme}
       tab={tab}
       onGroupsChanged={onGroupsChanged}
@@ -153,6 +162,7 @@ function GroupPage({
   slug,
   problemId,
   admin: staff,
+  user,
   theme,
   tab,
   onGroupsChanged,
@@ -160,6 +170,7 @@ function GroupPage({
   slug: string;
   problemId?: string;
   admin: boolean;
+  user?: CurrentUser | null;
   theme: ThemeMode;
   tab: GroupTab;
   onGroupsChanged?: () => void;
@@ -167,7 +178,10 @@ function GroupPage({
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const groupPath = `/groups/${encodeURIComponent(slug)}`;
-  const [group, setGroup] = useState<GroupDetail | null>(null);
+  const [group, setGroup] = useState<GroupDetail | null>(() => {
+    const cached = peekGroup(slug);
+    return cached ? { ...cached, categories: sortCategoriesByOrder(cached.categories) } : null;
+  });
   const [error, setError] = useState("");
   const [categoryManagerOpen, setCategoryManagerOpen] = useState(false);
 
@@ -201,6 +215,8 @@ function GroupPage({
       </section>
     );
   }
+
+  if (tab === "ranking") return <GroupRankingPage group={group} />;
 
   if (tab === "submit") return <SubmissionPanel group={group} theme={theme} />;
 
@@ -272,25 +288,32 @@ function GroupPage({
     );
   }
 
-  if (tab === "edit" && admin && problemId && group.problems.some((p) => p.id === Number(problemId))) {
-    return (
-      <EditProblemPage
-        problemId={Number(problemId)}
-        groupAllowedLanguages={group.allowed_languages}
-        backPath={groupPath}
-        onSaved={() => onGroupsChanged?.()}
-      />
-    );
+  if (tab === "edit" && admin && problemId) {
+    const problem = group.problems.find((p) => p.id === Number(problemId));
+    if (problem && problem.can_edit !== false) {
+      return (
+        <EditProblemPage
+          problemId={problem.id}
+          groupAllowedLanguages={group.allowed_languages}
+          backPath={groupPath}
+          previewPath={`${groupPath}/problems/${problem.id}`}
+          testsPath={`${groupPath}/problems/${problem.id}/tests`}
+          onSaved={() => onGroupsChanged?.()}
+        />
+      );
+    }
   }
 
   if (tab === "tests" && admin && problemId) {
     const problem = group.problems.find((p) => p.id === Number(problemId));
-    if (problem) {
+    if (problem && problem.can_edit !== false) {
       return (
         <ProblemTestsPage
           problemId={problem.id}
           problemTitle={problem.title}
           backPath={groupPath}
+          previewPath={`${groupPath}/problems/${problem.id}`}
+          editPath={`${groupPath}/problems/${problem.id}/edit`}
         />
       );
     }
@@ -309,7 +332,7 @@ function GroupPage({
         </section>
       );
     }
-    return <ProblemPage group={group} admin={admin} />;
+    return <ProblemPage group={group} admin={admin} user={user} />;
   }
 
   const progress = readProgressMap();
@@ -1804,9 +1827,9 @@ function GroupTasks({
                                       setLastProblemId(problem.id, group.slug)
                                     }
                                     title="Otwórz edytor rozwiązania"
-                                    className="relative z-10 inline-flex h-7 items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 text-xs font-medium text-ink transition-colors hover:border-line-strong hover:bg-subtle"
+                                    className="btn-primary relative z-10 !h-7 !px-2.5 !text-xs"
                                   >
-                                    <Code2 className="size-3.5 text-ink-muted" />
+                                    <Send aria-hidden="true" className="size-3.5" />
                                     <span className="hidden sm:inline">Wyślij</span>
                                   </Link>
                                 </>
@@ -1873,51 +1896,55 @@ function GroupTasks({
 
                                     {isMenuOpen && (
                                       <div className="absolute right-0 top-8 z-30 w-52 overflow-hidden rounded-md border border-line bg-surface py-1 shadow-lg">
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setOpenMenuProblemId(null);
-                                            navigate(`${groupPath}/problems/${problem.id}/edit`);
-                                          }}
-                                          className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-xs text-ink hover:bg-subtle"
-                                        >
-                                          <Pencil className="size-3.5 text-ink-muted" />
-                                          <span>Edytuj treść i limity…</span>
-                                        </button>
+                                        {problem.can_edit !== false && (
+                                          <>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setOpenMenuProblemId(null);
+                                                navigate(`${groupPath}/problems/${problem.id}/edit`);
+                                              }}
+                                              className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-xs text-ink hover:bg-subtle"
+                                            >
+                                              <Pencil className="size-3.5 text-ink-muted" />
+                                              <span>Edytuj treść i limity…</span>
+                                            </button>
 
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setOpenMenuProblemId(null);
-                                            navigate(`${groupPath}/problems/${problem.id}/tests`);
-                                          }}
-                                          className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-xs text-ink hover:bg-subtle"
-                                        >
-                                          <ListChecks className="size-3.5 text-ink-muted" />
-                                          <span>Testy i grupy…</span>
-                                        </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setOpenMenuProblemId(null);
+                                                navigate(`${groupPath}/problems/${problem.id}/tests`);
+                                              }}
+                                              className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-xs text-ink hover:bg-subtle"
+                                            >
+                                              <ListChecks className="size-3.5 text-ink-muted" />
+                                              <span>Testy i grupy…</span>
+                                            </button>
 
-                                        <button
-                                          type="button"
-                                          disabled={pending}
-                                          onClick={() => {
-                                            setOpenMenuProblemId(null);
-                                            void runAction(async () => {
-                                              const res = await rejudgeProblem(
-                                                problem.id
-                                              );
-                                              setNotice(
-                                                `Przekazano do ponownej oceny: ${res.rejudged_count}.`
-                                              );
-                                            });
-                                          }}
-                                          className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-xs text-ink hover:bg-subtle"
-                                        >
-                                          <RotateCcw className="size-3.5 text-ink-muted" />
-                                          <span>Oceń ponownie zgłoszenia</span>
-                                        </button>
+                                            <button
+                                              type="button"
+                                              disabled={pending}
+                                              onClick={() => {
+                                                setOpenMenuProblemId(null);
+                                                void runAction(async () => {
+                                                  const res = await rejudgeProblem(
+                                                    problem.id
+                                                  );
+                                                  setNotice(
+                                                    `Przekazano do ponownej oceny: ${res.rejudged_count}.`
+                                                  );
+                                                });
+                                              }}
+                                              className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-xs text-ink hover:bg-subtle"
+                                            >
+                                              <RotateCcw className="size-3.5 text-ink-muted" />
+                                              <span>Oceń ponownie zgłoszenia</span>
+                                            </button>
 
-                                        <div className="my-1 border-t border-line" />
+                                            <div className="my-1 border-t border-line" />
+                                          </>
+                                        )}
 
                                         <button
                                           type="button"
@@ -1931,19 +1958,21 @@ function GroupTasks({
                                           <span>Odepnij z tej grupy</span>
                                         </button>
 
-                                        <button
-                                          type="button"
-                                          disabled={pending}
-                                          onClick={() => {
-                                            setOpenMenuProblemId(null);
-                                            setDeleteModalError("");
-                                            setPermanentDeleteIds([problem.id]);
-                                          }}
-                                          className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-xs text-red-700 hover:bg-red-600/10 dark:text-red-400"
-                                        >
-                                          <Trash2 className="size-3.5" />
-                                          <span>Usuń trwale z systemu…</span>
-                                        </button>
+                                        {problem.can_edit !== false && (
+                                          <button
+                                            type="button"
+                                            disabled={pending}
+                                            onClick={() => {
+                                              setOpenMenuProblemId(null);
+                                              setDeleteModalError("");
+                                              setPermanentDeleteIds([problem.id]);
+                                            }}
+                                            className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-xs text-red-700 hover:bg-red-600/10 dark:text-red-400"
+                                          >
+                                            <Trash2 className="size-3.5" />
+                                            <span>Usuń trwale z systemu…</span>
+                                          </button>
+                                        )}
                                       </div>
                                     )}
                                   </div>

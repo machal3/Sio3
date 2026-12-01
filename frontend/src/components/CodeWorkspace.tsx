@@ -8,9 +8,7 @@ import { ChevronDown, FileUp, RotateCcw, Send } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { getLanguageMeta } from "../languages";
 import { formatTimeLimit, type ThemeMode } from "../storage";
-import type { EvalMode, LanguageId, SubmissionDetail } from "../types";
-import { ResultDrawer } from "./ResultDrawer";
-import { VerdictBadge } from "./VerdictBadge";
+import type { EvalMode, LanguageId } from "../types";
 
 interface CodeWorkspaceProps {
   code: string;
@@ -27,11 +25,6 @@ interface CodeWorkspaceProps {
   onChange: (value: string) => void;
   onReset: () => void;
   onSubmit: () => void;
-  drawerOpen: boolean;
-  onOpenDrawer: () => void;
-  onCloseDrawer: () => void;
-  activeSubmission: SubmissionDetail | null;
-  loadingSubmission: boolean;
 }
 
 const editorStructureTheme = EditorView.theme({
@@ -75,11 +68,6 @@ export function CodeWorkspace({
   onChange,
   onReset,
   onSubmit,
-  drawerOpen,
-  onOpenDrawer,
-  onCloseDrawer,
-  activeSubmission,
-  loadingSubmission,
 }: CodeWorkspaceProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const submitRef = useRef(onSubmit);
@@ -232,18 +220,6 @@ export function CodeWorkspace({
         </div>
 
         <div className="ml-auto flex flex-wrap items-center gap-2">
-          {!drawerOpen && activeSubmission && (
-            <button
-              type="button"
-              onClick={onOpenDrawer}
-              title="Pokaż ostatni wynik"
-              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 text-xs font-mono text-ink-soft transition-colors hover:border-line-strong hover:text-ink"
-            >
-              <VerdictBadge status={activeSubmission.status} size="sm" />
-              <span>#{activeSubmission.id}</span>
-            </button>
-          )}
-
           <input
             ref={fileInputRef}
             type="file"
@@ -293,14 +269,6 @@ export function CodeWorkspace({
           </button>
         </div>
       </div>
-
-      {drawerOpen && (
-        <ResultDrawer
-          submission={activeSubmission}
-          loading={loadingSubmission}
-          onClose={onCloseDrawer}
-        />
-      )}
 
       <div className="min-h-80 flex-1 overflow-hidden pw-cm-wrapper">
         <CodeMirror

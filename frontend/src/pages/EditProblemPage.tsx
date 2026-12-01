@@ -1,5 +1,6 @@
+import { Eye, ListChecks } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { fetchProblemDetail, updateProblem } from "../api";
 import { BackLink } from "../components/BackLink";
 import { ProblemLanguagePicker } from "../components/LanguagePicker";
@@ -7,16 +8,20 @@ import { MarkdownContent } from "../components/MarkdownContent";
 import { groupLabel, rescale, splitEvenly } from "../testGroups";
 import type { EvalMode, LanguageId, TestGroup } from "../types";
 
-/** Strona „Edytuj treść i limity” (`/groups/:slug/problems/:id/edit`). */
+/** Strona „Edytuj treść i limity” (`/groups/:slug/problems/:id/edit` lub `/bank/problems/:id/edit`). */
 export function EditProblemPage({
   problemId,
   groupAllowedLanguages,
   backPath,
+  previewPath,
+  testsPath,
   onSaved,
 }: {
   problemId: number;
   groupAllowedLanguages?: LanguageId[];
   backPath: string;
+  previewPath?: string;
+  testsPath?: string;
   onSaved: () => void;
 }) {
   const navigate = useNavigate();
@@ -109,12 +114,31 @@ export function EditProblemPage({
 
   return (
     <section className="mx-auto w-full max-w-6xl space-y-5 px-4 py-6 sm:px-6">
-      <header className="flex flex-wrap items-center gap-3">
-        <BackLink to={backPath} />
-        <h1 className="min-w-0 truncate text-[15px] font-semibold tracking-tight text-ink">
-          Edytuj treść i limity
-          {title && <span className="font-normal text-ink-muted"> · {title}</span>}
-        </h1>
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3">
+          <BackLink to={backPath} />
+          <h1 className="min-w-0 truncate text-[15px] font-semibold tracking-tight text-ink">
+            Edytuj treść i limity
+            {title && <span className="font-normal text-ink-muted"> · {title}</span>}
+          </h1>
+        </div>
+
+        {(previewPath || testsPath) && (
+          <div className="flex items-center gap-2">
+            {previewPath && (
+              <Link to={previewPath} className="btn-secondary !h-8 !text-xs">
+                <Eye className="size-3.5 text-ink-muted" />
+                <span>Podgląd</span>
+              </Link>
+            )}
+            {testsPath && (
+              <Link to={testsPath} className="btn-secondary !h-8 !text-xs">
+                <ListChecks className="size-3.5 text-ink-muted" />
+                <span>Testy i grupy</span>
+              </Link>
+            )}
+          </div>
+        )}
       </header>
 
       {loading ? (

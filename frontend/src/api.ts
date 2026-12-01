@@ -1,5 +1,6 @@
 import type {
   AdminUser,
+  BankProblem,
   BulkGroupTasksAction,
   CreatedUserCredentials,
   CurrentUser,
@@ -153,25 +154,71 @@ export async function fetchGroups(signal: AbortSignal) {
   );
 }
 
+// Ostatnie odpowiedzi grupy i rankingu: przy przełączaniu zakładek strona pokazuje je od razu,
+// a świeże dane dociąga w tle. Czyszczone przy zmianie użytkownika (wyniki są per konto).
+const lastGroup = new Map<string, GroupDetail>();
+const lastRanking = new Map<string, GroupRanking>();
+
+export function peekGroup(slug: string) {
+  return lastGroup.get(slug);
+}
+
+export function peekGroupRanking(slug: string, category: string) {
+  return lastRanking.get(`${slug}?${category}`);
+}
+
+export function clearGroupCache() {
+  lastGroup.clear();
+  lastRanking.clear();
+}
+
 export async function fetchGroup(slug: string, signal: AbortSignal) {
-  return parseJsonOrError<GroupDetail>(
+  const group = await parseJsonOrError<GroupDetail>(
     await fetch(`/api/groups/${encodeURIComponent(slug)}`, {
         signal,
     })
   );
+  lastGroup.set(slug, group);
+  return group;
 }
 
 async function adminRequest<T>(
   method: "GET" | "POST" | "PATCH" | "DELETE",
   path: string,
-  body?: FormData | string
+  body?: FormData | string,
+  signal?: AbortSignal
 ) {
   const headers: Record<string, string> =
     typeof body === "string" ? { "Content-Type": "application/json" } : {};
-  const res = await fetch(`/api/admin/${path}`, { method, headers, body });
+  const res = await fetch(`/api/admin/${path}`, {
+    method,
+    headers,
+    body,
+    signal,
+  });
   notifyIfSessionEnded(res);
   if (res.status === 204) return undefined as T;
   return parseJsonOrError<T>(res);
+}
+
+export function fetchBankProblems(signal?: AbortSignal) {
+  return adminRequest<BankProblem[]>("GET", "problems", undefined, signal);
+}
+
+export function createBankProblem(data: FormData) {
+  return adminRequest<BankProblem>("POST", "problems", data);
+}
+
+export function setProblemVisibility(problemId: number, isShared: boolean) {
+  return adminRequest<BankProblem>(
+    "PATCH",
+    `problems/${problemId}/visibility`,
+    JSON.stringify({ is_shared: isShared })
+  );
+}
+
+export function copyProblemToBank(problemId: number) {
+  return adminRequest<BankProblem>("POST", `problems/${problemId}/copy`);
 }
 
 export function createGroup(data: FormData) {
@@ -430,4 +477,37 @@ export function updateTestGroup(
 
 export function deleteTestGroup(problemId: number, groupId: number) {
   return adminRequest<ProblemTests>("DELETE", `problems/${problemId}/groups/${groupId}`);
+}
+
+export interface RankingPreferences {
+  hide_username: boolean;
+  hide_points: boolean;
+}
+
+export interface GroupRanking {
+  preferences: RankingPreferences | null;
+  entries: {
+    place: number;
+    username: string | null;
+    total: number | null;
+    scores: Record<string, number> | null;
+  }[];
+}
+
+export async function fetchGroupRanking(slug: string, category: string, signal?: AbortSignal) {
+  const params = category ? `?category_id=${encodeURIComponent(category)}` : "";
+  const res = await fetch(`/api/groups/${encodeURIComponent(slug)}/ranking${params}`, { signal });
+  const ranking = await parseJsonOrError<GroupRanking>(res);
+  lastRanking.set(`${slug}?${category}`, ranking);
+  return ranking;
+}
+
+export async function saveRankingPreferences(slug: string, preferences: RankingPreferences) {
+  const res = await fetch(`/api/groups/${encodeURIComponent(slug)}/ranking`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(preferences),
+  });
+  notifyIfSessionEnded(res);
+  if (!res.ok) await parseJsonOrError(res);
 }

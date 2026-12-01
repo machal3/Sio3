@@ -1,20 +1,21 @@
-import { Check, FolderPlus, Plus, Search, Upload } from "lucide-react";
+import { Check, Eye, FolderPlus, Globe, Lock, Plus, Search, Upload } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
 import {
   attachProblemToGroup,
   createGroup,
   createGroupTaskCategory,
-  fetchAllProblems,
+  fetchBankProblems,
   uploadProblem,
 } from "../api";
 import { formatTimeLimit } from "../storage";
 import { DEFAULT_LANGUAGE_IDS } from "../languages";
 import type {
+  BankProblem,
   EvalMode,
   GroupProblem,
   GroupTaskCategory,
   LanguageId,
-  ProblemSummary,
 } from "../types";
 import { LanguagePicker, ProblemLanguagePicker } from "./LanguagePicker";
 import { MarkdownContent } from "./MarkdownContent";
@@ -200,9 +201,10 @@ function AddProblemPanel({
   const [zipName, setZipName] = useState<string | null>(null);
 
   // Pula istniejących zadań
-  const [pool, setPool] = useState<ProblemSummary[]>([]);
+  const [pool, setPool] = useState<BankProblem[]>([]);
   const [loadingPool, setLoadingPool] = useState(false);
   const [poolSearch, setPoolSearch] = useState("");
+  const [poolFilter, setPoolFilter] = useState<"all" | "private" | "public">("all");
   const [attachingId, setAttachingId] = useState<number | null>(null);
 
   useEffect(() => {
@@ -220,7 +222,7 @@ function AddProblemPanel({
     if (mode !== "pool") return;
     const ctrl = new AbortController();
     setLoadingPool(true);
-    fetchAllProblems(ctrl.signal)
+    fetchBankProblems(ctrl.signal)
       .then((items) => {
         if (!ctrl.signal.aborted) setPool(items);
       })
@@ -283,7 +285,7 @@ function AddProblemPanel({
     }
   }
 
-  async function handleAttachExisting(problem: ProblemSummary) {
+  async function handleAttachExisting(problem: BankProblem) {
     setAttachingId(problem.id);
     setError("");
     try {
@@ -307,9 +309,12 @@ function AddProblemPanel({
   const availableProblems = pool.filter(
     (p) =>
       !existingSet.has(p.id) &&
+      (poolFilter === "all" ||
+        (poolFilter === "public" ? p.is_shared : !p.is_shared)) &&
       (p.title.toLocaleLowerCase("pl").includes(q) ||
         p.slug.includes(q) ||
-        `#${p.id}`.includes(q))
+        `#${p.id}`.includes(q) ||
+        (p.owner_username?.toLocaleLowerCase("pl").includes(q) ?? false))
   );
 
   const sourceTabs = [
@@ -474,6 +479,15 @@ function AddProblemPanel({
                 onChange={setCustomLanguages}
                 disabled={busy}
               />
+              <label className="!flex cursor-pointer items-center gap-2 !font-normal text-ink">
+                <input
+                  type="checkbox"
+                  name="is_shared"
+                  value="true"
+                  className="accent-ink"
+                />
+                <span>Udostępnij również w publicznej bazie zadań prowadzących</span>
+              </label>
             </section>
 
             <section className="form-section">
@@ -639,9 +653,34 @@ function AddProblemPanel({
           </form>
         ) : (
           <section className="form-section">
-            <div className="form-section-head">
-              <h3 className="form-section-title">Wybierz zadanie z bazy</h3>
-              <p className="form-section-hint">Twoje zadania oraz zadania udostępnione w publicznej bazie.</p>
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div className="form-section-head">
+                <h3 className="form-section-title">Wybierz zadanie z bazy</h3>
+                <p className="form-section-hint">
+                  Twoja baza prywatna oraz wspólna baza publiczna prowadzących.
+                </p>
+              </div>
+              <div role="group" aria-label="Filtr bazy zadań" className="segmented">
+                {(
+                  [
+                    ["all", "Wszystkie"],
+                    ["private", "Prywatna"],
+                    ["public", "Publiczna"],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    aria-pressed={poolFilter === val}
+                    onClick={() => setPoolFilter(val)}
+                    className="segmented-btn"
+                  >
+                    {val === "private" && <Lock className="size-3" />}
+                    {val === "public" && <Globe className="size-3" />}
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
             </div>
 
             {error && (
@@ -665,22 +704,38 @@ function AddProblemPanel({
               <p className="py-10 text-center text-xs text-ink-muted">Ładowanie bazy zadań…</p>
             ) : availableProblems.length === 0 ? (
               <p className="rounded-md border border-dashed border-line py-10 text-center text-xs text-ink-muted">
-                {pool.length === existingSet.size
+                {pool.length > 0 && pool.every((p) => existingSet.has(p.id))
                   ? "Wszystkie zadania z bazy są już przypisane do tej grupy."
-                  : "Brak zadań pasujących do wyszukiwania."}
+                  : "Brak zadań pasujących do wybranych kryteriów."}
               </p>
             ) : (
               <ul className="max-h-[26rem] divide-y divide-line overflow-y-auto rounded-md border border-line bg-surface">
                 {availableProblems.map((prob) => (
                   <li
                     key={prob.id}
-                    className="flex items-center justify-between gap-4 px-4 py-3.5 hover:bg-subtle/40"
+                    className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5 hover:bg-subtle/40"
                   >
-                    <div className="grid min-w-0 gap-1">
-                      <div className="flex items-center gap-2">
+                    <div className="grid min-w-0 flex-1 gap-1">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-[13px] font-medium text-ink">{prob.title}</span>
                         <span className="rounded border border-line bg-subtle px-1.5 py-0.5 font-mono text-[10px] text-ink-soft">
                           {prob.eval_mode === "c_unit" ? "C17" : "I/O"}
+                        </span>
+                        <span className="inline-flex items-center gap-1 rounded border border-line bg-code-bg px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
+                          {prob.is_shared ? (
+                            <>
+                              <Globe className="size-2.5" />
+                              <span>
+                                Publiczne
+                                {prob.owner_username ? ` · ${prob.owner_username}` : ""}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <Lock className="size-2.5" />
+                              <span>Prywatne</span>
+                            </>
+                          )}
                         </span>
                       </div>
                       <div className="font-mono text-[11px] text-ink-muted tabular-nums">
@@ -690,15 +745,25 @@ function AddProblemPanel({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={attachingId !== null}
-                      onClick={() => void handleAttachExisting(prob)}
-                      className="btn-secondary !h-8 !px-3 !text-xs shrink-0"
-                    >
-                      <Plus className="size-3.5" />
-                      <span>{attachingId === prob.id ? "Dodawanie…" : "Podepnij"}</span>
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Link
+                        to={`/bank/problems/${prob.id}${prob.is_shared ? "?from=public" : ""}`}
+                        className="btn-ghost !h-8 !px-2.5 !text-xs"
+                        title="Podgląd zadania w bazie"
+                      >
+                        <Eye className="size-3.5" />
+                        <span>Podgląd</span>
+                      </Link>
+                      <button
+                        type="button"
+                        disabled={attachingId !== null}
+                        onClick={() => void handleAttachExisting(prob)}
+                        className="btn-secondary !h-8 !px-3 !text-xs shrink-0"
+                      >
+                        <Plus className="size-3.5" />
+                        <span>{attachingId === prob.id ? "Dodawanie…" : "Podepnij"}</span>
+                      </button>
+                    </div>
                   </li>
                 ))}
               </ul>

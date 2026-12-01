@@ -71,6 +71,7 @@ fn api_routes(state: AppState) -> Router<AppState> {
         .route("/health", get(health_check))
         .route("/groups", get(list_groups))
         .route("/groups/:slug", get(get_group_by_slug))
+        .merge(crate::ranking::routes())
         .route("/problems", get(list_problems))
         .route("/problems/:id", get(get_problem))
         .route(
@@ -233,6 +234,8 @@ async fn get_group_by_slug(
             gp.due_date,
             p.max_submissions_per_user,
             p.allowed_languages,
+            p.is_shared,
+            ($3 OR COALESCE(p.owner_id = $2, FALSE)) AS can_edit,
             COALESCE(
                 (SELECT COUNT(*) FROM submissions s WHERE s.problem_id = p.id AND $2::int4 IS NOT NULL AND s.user_id = $2),
                 0
@@ -261,6 +264,7 @@ async fn get_group_by_slug(
     )
     .bind(g.id)
     .bind(viewer_id)
+    .bind(include_private)
     .fetch_all(&state.db)
     .await
     .map_err(|err| {

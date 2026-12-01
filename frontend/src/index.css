@@ -337,6 +337,23 @@
   overflow-y: hidden;
 }
 
+/* Wynik testu, który właśnie przyszedł z sędziego, wjeżdża z krótkim podświetleniem. */
+@keyframes pw-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+    background-color: var(--pw-accent-soft);
+  }
+}
+.pw-row-in {
+  animation: pw-row-in 0.45s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pw-row-in {
+    animation: none;
+  }
+}
+
 @layer components {
   .sheet {
     background-color: var(--pw-surface);

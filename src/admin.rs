@@ -20,12 +20,12 @@ use tracing::{error, info, warn};
 use crate::api::{api_error, ApiError, AppState};
 use crate::auth::{admin_user_routes, CurrentUser};
 use crate::models::{
-    default_io_languages_vec, normalize_allowed_languages, AttachProblemRequest,
+    default_io_languages_vec, normalize_allowed_languages, AttachProblemRequest, BankProblemDto,
     BulkGroupTasksRequest, CreateGroupRequest, CreateGroupTaskCategoryRequest,
     DeleteGroupTaskCategoryQuery, DeleteGroupTaskCategoryResponse, GroupProblemDto,
     GroupSummaryDto, GroupTaskCategoryDto, ProblemSummaryDto, RejudgeResponse,
-    ReorderGroupTaskCategoriesRequest, UpdateGroupRequest, UpdateGroupTaskCategoryRequest,
-    UpdateGroupTaskRequest, UpdateProblemRequest,
+    ReorderGroupTaskCategoriesRequest, SetProblemVisibilityRequest, UpdateGroupRequest,
+    UpdateGroupTaskCategoryRequest, UpdateGroupTaskRequest, UpdateProblemRequest,
 };
 
 /// Maksymalny rozmiar przesłanego archiwum `.zip` (64 MiB).
@@ -111,6 +111,11 @@ pub async fn require_admin(
                 "SELECT EXISTS(SELECT 1 FROM groups WHERE id = $1 AND owner_id = $2)",
                 param("group_id"),
             ))
+        } else if route == "/problems/:problem_id/copy" {
+            Some((
+                "SELECT EXISTS(SELECT 1 FROM problems WHERE id = $1 AND (owner_id = $2 OR is_shared))",
+                param("problem_id"),
+            ))
         } else if route.starts_with("/problems/") {
             Some((
                 "SELECT EXISTS(SELECT 1 FROM problems WHERE id = $1 AND owner_id = $2)",
@@ -176,8 +181,22 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         )
         .route("/groups/:group_id/tasks/bulk", post(bulk_update_group_tasks))
         .route(
+            "/problems",
+            get(list_bank_problems)
+                .post(create_bank_problem)
+                .layer(DefaultBodyLimit::max(MAX_ZIP_UPLOAD_BYTES + 2 * 1024 * 1024)),
+        )
+        .route(
             "/problems/:problem_id",
             patch(update_problem).delete(delete_problem_permanently),
+        )
+        .route(
+            "/problems/:problem_id/visibility",
+            patch(set_problem_visibility),
+        )
+        .route(
+            "/problems/:problem_id/copy",
+            post(copy_problem_to_bank),
         )
         .route("/problems/:problem_id/rejudge", post(rejudge_problem))
         .merge(admin_user_routes())
@@ -1336,6 +1355,8 @@ async fn attach_existing_problem_to_group(
             gp.due_date,
             p.max_submissions_per_user,
             p.allowed_languages,
+            p.is_shared,
+            ($3 OR COALESCE(p.owner_id = $4, FALSE)) AS can_edit,
             0::int8 AS user_submission_count,
             FALSE AS user_solved,
             NULL::text AS user_last_status,
@@ -1350,6 +1371,8 @@ async fn attach_existing_problem_to_group(
     )
     .bind(group_id)
     .bind(payload.problem_id)
+    .bind(user.is_admin)
+    .bind(user.id)
     .fetch_one(&mut *tx)
     .await
     .map_err(|err| {
@@ -1365,30 +1388,114 @@ async fn attach_existing_problem_to_group(
     Ok((StatusCode::OK, Json(attached)))
 }
 
-async fn upload_problem_to_group(
-    State(state): State<AppState>,
-    user: CurrentUser,
-    Path(group_id): Path<i32>,
-    mut multipart: Multipart,
-) -> Result<(StatusCode, Json<GroupProblemDto>), ApiError> {
-    let group_exists = sqlx::query_scalar!(
-        r#"SELECT EXISTS(SELECT 1 FROM groups WHERE id = $1) AS "exists!""#,
-        group_id
+async fn load_bank_problem(
+    conn: &mut sqlx::PgConnection,
+    problem_id: i32,
+    user: &CurrentUser,
+) -> Result<BankProblemDto, ApiError> {
+    sqlx::query_as::<_, BankProblemDto>(
+        r#"
+        SELECT
+            p.id,
+            p.slug,
+            p.title,
+            p.eval_mode,
+            (p.checker_path IS NOT NULL) AS has_custom_checker,
+            p.time_limit_ms,
+            p.memory_limit_kb,
+            COUNT(tc.id) AS test_count,
+            (SELECT COALESCE(SUM(tg.points), 0)::int4 FROM test_groups tg WHERE tg.problem_id = p.id) AS max_points,
+            p.owner_id,
+            u.username AS owner_username,
+            p.is_shared,
+            ($2 OR COALESCE(p.owner_id = $3, FALSE)) AS can_edit,
+            (SELECT COUNT(*) FROM group_problems gp WHERE gp.problem_id = p.id) AS group_count,
+            p.created_at
+        FROM problems p
+        LEFT JOIN users u ON u.id = p.owner_id
+        LEFT JOIN test_cases tc ON tc.problem_id = p.id
+        WHERE p.id = $1
+        GROUP BY p.id, u.username
+        "#,
     )
-    .fetch_one(&state.db)
+    .bind(problem_id)
+    .bind(user.is_admin)
+    .bind(user.id)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(|err| {
-        error!(error = %err, "Błąd sprawdzania grupy przy wgrywaniu zadania");
+        error!(problem_id, error = %err, "Błąd odczytu zadania z bazy zadań");
         api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+    })?
+    .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Nie znaleziono zadania"))
+}
+
+async fn list_bank_problems(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> Result<Json<Vec<BankProblemDto>>, ApiError> {
+    let items = sqlx::query_as::<_, BankProblemDto>(
+        r#"
+        SELECT
+            p.id,
+            p.slug,
+            p.title,
+            p.eval_mode,
+            (p.checker_path IS NOT NULL) AS has_custom_checker,
+            p.time_limit_ms,
+            p.memory_limit_kb,
+            COUNT(tc.id) AS test_count,
+            (SELECT COALESCE(SUM(tg.points), 0)::int4 FROM test_groups tg WHERE tg.problem_id = p.id) AS max_points,
+            p.owner_id,
+            u.username AS owner_username,
+            p.is_shared,
+            ($1 OR COALESCE(p.owner_id = $2, FALSE)) AS can_edit,
+            (SELECT COUNT(*) FROM group_problems gp WHERE gp.problem_id = p.id) AS group_count,
+            p.created_at
+        FROM problems p
+        LEFT JOIN users u ON u.id = p.owner_id
+        LEFT JOIN test_cases tc ON tc.problem_id = p.id
+        WHERE $1 OR p.owner_id = $2 OR p.is_shared
+        GROUP BY p.id, u.username
+        ORDER BY p.id DESC
+        "#,
+    )
+    .bind(user.is_admin)
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|err| {
+        error!(error = %err, "Błąd pobierania bazy zadań");
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Nie udało się pobrać bazy zadań",
+        )
     })?;
 
-    if !group_exists {
-        return Err(api_error(
-            StatusCode::NOT_FOUND,
-            "Wybrana grupa nie istnieje",
-        ));
-    }
+    Ok(Json(items))
+}
 
+struct ParsedProblemMultipart {
+    title: String,
+    explicit_slug: Option<String>,
+    statement: String,
+    eval_mode: String,
+    starter_code: Option<String>,
+    time_limit_ms: i32,
+    memory_limit_kb: i32,
+    max_score: i32,
+    max_submissions_per_user: Option<i32>,
+    is_shared: bool,
+    category_id: Option<i32>,
+    due_date: Option<NaiveDate>,
+    allowed_languages: Option<Vec<String>>,
+    display_order: Option<i32>,
+    zip_bytes: Option<Vec<u8>>,
+}
+
+async fn parse_problem_multipart(
+    mut multipart: Multipart,
+) -> std::result::Result<ParsedProblemMultipart, ApiError> {
     let mut title: Option<String> = None;
     let mut slug: Option<String> = None;
     let mut statement_md: Option<String> = None;
@@ -1397,6 +1504,8 @@ async fn upload_problem_to_group(
     let mut time_limit_ms: i32 = 1000;
     let mut memory_limit_kb: i32 = 262_144;
     let mut max_score: i32 = DEFAULT_MAX_SCORE;
+    let mut max_submissions_per_user: Option<i32> = None;
+    let mut is_shared = false;
     let mut category_id: Option<i32> = None;
     let mut due_date: Option<NaiveDate> = None;
     let mut allowed_languages: Option<Vec<String>> = None;
@@ -1507,6 +1616,26 @@ async fn upload_problem_to_group(
                     })?;
                 }
             }
+            "max_submissions_per_user" => {
+                if !text.trim().is_empty() {
+                    let n = text.trim().parse::<i32>().map_err(|_| {
+                        api_error(
+                            StatusCode::BAD_REQUEST,
+                            "Limit zgłoszeń musi mieścić się w przedziale 1..1000",
+                        )
+                    })?;
+                    if !(1..=1000).contains(&n) {
+                        return Err(api_error(
+                            StatusCode::BAD_REQUEST,
+                            "Limit zgłoszeń musi mieścić się w przedziale 1..1000",
+                        ));
+                    }
+                    max_submissions_per_user = Some(n);
+                }
+            }
+            "is_shared" => {
+                is_shared = matches!(text.trim(), "true" | "1" | "on");
+            }
             "category_id" => {
                 if !text.trim().is_empty() {
                     category_id = Some(text.trim().parse::<i32>().map_err(|_| {
@@ -1569,8 +1698,13 @@ async fn upload_problem_to_group(
 
     let title = title
         .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Pole `title` jest wymagane"))?;
+        .filter(|t| !t.is_empty() && t.len() <= 255)
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "Pole `title` jest wymagane (maks. 255 znaków)",
+            )
+        })?;
 
     let statement = statement_md
         .map(|s| s.trim().to_string())
@@ -1610,10 +1744,7 @@ async fn upload_problem_to_group(
         ));
     }
 
-    // Bez paczki: zadanie powstaje bez testów, które admin doda ręcznie w oknie „Testy i grupy”.
-    let raw_zip = zip_bytes;
-
-    let base_slug = match slug.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+    let explicit_slug = match slug.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
         Some(s) => {
             if !is_valid_slug(&s) {
                 return Err(api_error(
@@ -1621,12 +1752,118 @@ async fn upload_problem_to_group(
                     "Pole `slug` może zawierać wyłącznie małe litery a-z, cyfry 0-9 i pojedyncze myślniki",
                 ));
             }
-            s
+            Some(s)
         }
-        None => slugify_ascii(&title),
+        None => None,
     };
 
-    let unpacked = match raw_zip {
+    Ok(ParsedProblemMultipart {
+        title,
+        explicit_slug,
+        statement,
+        eval_mode,
+        starter_code,
+        time_limit_ms,
+        memory_limit_kb,
+        max_score,
+        max_submissions_per_user,
+        is_shared,
+        category_id,
+        due_date,
+        allowed_languages,
+        display_order,
+        zip_bytes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_problem_row(
+    tx: &mut sqlx::PgConnection,
+    explicit_slug: Option<&str>,
+    title: &str,
+    statement: &str,
+    time_limit_ms: i32,
+    memory_limit_kb: i32,
+    eval_mode: &str,
+    starter: &str,
+    stored_languages: &Option<Vec<String>>,
+    max_submissions_per_user: Option<i32>,
+    owner_id: i32,
+    is_shared: bool,
+) -> std::result::Result<(i32, String), ApiError> {
+    let base_slug = explicit_slug
+        .map(str::to_string)
+        .unwrap_or_else(|| slugify_ascii(title));
+    let max_attempts = if explicit_slug.is_some() { 1 } else { 1000 };
+
+    for attempt in 1..=max_attempts {
+        let candidate = if attempt == 1 {
+            base_slug.clone()
+        } else {
+            format!("{base_slug}-{attempt}")
+        };
+
+        let inserted = sqlx::query_scalar::<_, i32>(
+            r#"
+            INSERT INTO problems (
+                slug, title, statement, time_limit_ms, memory_limit_kb, eval_mode,
+                starter_code, allowed_languages, max_submissions_per_user, owner_id, is_shared
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            ON CONFLICT (slug) DO NOTHING
+            RETURNING id
+            "#,
+        )
+        .bind(&candidate)
+        .bind(title)
+        .bind(statement)
+        .bind(time_limit_ms)
+        .bind(memory_limit_kb)
+        .bind(eval_mode)
+        .bind(starter)
+        .bind(stored_languages)
+        .bind(max_submissions_per_user)
+        .bind(owner_id)
+        .bind(is_shared)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| {
+            error!(error = %err, "Błąd wstawiania nowego zadania do tabeli `problems`");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Nie udało się zapisać zadania w bazie danych",
+            )
+        })?;
+
+        if let Some(id) = inserted {
+            return Ok((id, candidate));
+        }
+    }
+
+    Err(api_error(
+        StatusCode::CONFLICT,
+        "Zadanie o podanym slugu już istnieje",
+    ))
+}
+
+struct StoredNewProblem {
+    problem_id: i32,
+    slug: String,
+    problem_dir: std::path::PathBuf,
+    has_custom_checker: bool,
+    test_count: i64,
+    max_points: i32,
+    stored_languages: Option<Vec<String>>,
+}
+
+async fn store_parsed_problem_in_tx(
+    state: &AppState,
+    tx: &mut sqlx::PgConnection,
+    owner_id: i32,
+    parsed: &ParsedProblemMultipart,
+) -> std::result::Result<StoredNewProblem, ApiError> {
+    // Bez paczki: zadanie powstaje bez testów, które prowadzący doda ręcznie w oknie „Testy i grupy”.
+    let unpacked = match parsed.zip_bytes.clone() {
         Some(raw_zip) => tokio::task::spawn_blocking(move || unpack_problem_zip(&raw_zip))
             .await
             .map_err(|_| {
@@ -1643,85 +1880,54 @@ async fn upload_problem_to_group(
         },
     };
 
-    if eval_mode == "c_unit" && unpacked.harness_c.is_none() {
+    if parsed.eval_mode == "c_unit" && unpacked.harness_c.is_none() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "Zadanie w trybie `c_unit` wymaga dołączenia pliku `harness.c` wewnątrz paczki `.zip`",
         ));
     }
 
-    let starter = starter_code
+    let starter = parsed
+        .starter_code
+        .as_deref()
         .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
         .unwrap_or_else(|| {
-            if eval_mode == "c_unit" {
+            if parsed.eval_mode == "c_unit" {
                 DEFAULT_C_STARTER.to_string()
             } else {
                 DEFAULT_CPP_STARTER.to_string()
             }
         });
 
-    let mut tx = state.db.begin().await.map_err(|err| {
-        error!(error = %err, "Błąd otwarcia transakcji przy dodawaniu zadania");
-        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
-    })?;
-
-    let stored_languages = if eval_mode == "c_unit" {
+    let stored_languages = if parsed.eval_mode == "c_unit" {
         None
     } else {
-        allowed_languages
+        parsed.allowed_languages.clone()
     };
 
-    let problem_id = sqlx::query_scalar::<_, i32>(
-        r#"
-        INSERT INTO problems (slug, title, statement, time_limit_ms, memory_limit_kb, eval_mode, starter_code, allowed_languages, owner_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        ON CONFLICT (slug) DO NOTHING
-        RETURNING id
-        "#,
+    let (problem_id, saved_slug) = insert_problem_row(
+        tx,
+        parsed.explicit_slug.as_deref(),
+        &parsed.title,
+        &parsed.statement,
+        parsed.time_limit_ms,
+        parsed.memory_limit_kb,
+        &parsed.eval_mode,
+        &starter,
+        &stored_languages,
+        parsed.max_submissions_per_user,
+        owner_id,
+        parsed.is_shared,
     )
-    .bind(&base_slug)
-    .bind(&title)
-    .bind(&statement)
-    .bind(time_limit_ms)
-    .bind(memory_limit_kb)
-    .bind(&eval_mode)
-    .bind(&starter)
-    .bind(&stored_languages)
-    .bind(user.id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|err| {
-        error!(error = %err, "Błąd wstawiania nowego zadania do tabeli `problems`");
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Nie udało się zapisać zadania w bazie danych",
-        )
-    })?
-    .ok_or_else(|| api_error(StatusCode::CONFLICT, "Zadanie o podanym slugu już istnieje"))?;
-
-    let order = match display_order {
-        Some(o) => o,
-        None => {
-            sqlx::query_scalar!(
-                r#"
-                SELECT (COALESCE(MAX(display_order), 0) + 1)::int4 AS "next!"
-                FROM group_problems
-                WHERE group_id = $1
-                "#,
-                group_id
-            )
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|err| {
-                error!(error = %err, "Błąd wyliczania display_order");
-                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
-            })?
-        }
-    };
+    .await?;
 
     fs::create_dir_all(&state.problems_dir).await.map_err(|err| {
         error!(error = %err, "Błąd tworzenia katalogu zadań");
-        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie można zapisać plików zadania")
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Nie można zapisać plików zadania",
+        )
     })?;
     let problem_dir = state.problems_dir.join(problem_id.to_string());
     if let Err(err) = fs::create_dir(&problem_dir).await {
@@ -1751,7 +1957,7 @@ async fn upload_problem_to_group(
             // Zadanie bez testów: jedna grupa na wszystkie punkty, testy dojdą ręcznie.
             group_numbers.push(1);
         }
-        let group_points = split_points(max_score, &group_numbers);
+        let group_points = split_points(parsed.max_score, &group_numbers);
         let has_examples_group = group_numbers.contains(&0);
         let mut group_ids = HashMap::new();
         for (&number, &points) in &group_points {
@@ -1784,19 +1990,19 @@ async fn upload_problem_to_group(
             // Bez numeru w nazwie — numer testu zmienia się przy ręcznym dodawaniu/usuwaniu testów.
             let test_name = tc.stem.clone();
 
-            sqlx::query!(
+            sqlx::query(
                 r#"
                 INSERT INTO test_cases (problem_id, ordinal, name, input_path, expected_output_path, is_sample, group_id)
                 VALUES ($1, $2, $3, $4, $5, $6, $7)
                 "#,
-                problem_id,
-                ordinal,
-                test_name,
-                in_rel,
-                out_rel,
-                is_sample,
-                group_ids[&tc.group],
             )
+            .bind(problem_id)
+            .bind(ordinal)
+            .bind(test_name)
+            .bind(in_rel)
+            .bind(out_rel)
+            .bind(is_sample)
+            .bind(group_ids[&tc.group])
             .execute(&mut *tx)
             .await?;
         }
@@ -1818,17 +2024,17 @@ async fn upload_problem_to_group(
     };
 
     if checker_rel.is_some() || harness_rel.is_some() {
-        if let Err(err) = sqlx::query!(
+        if let Err(err) = sqlx::query(
             r#"
             UPDATE problems
             SET checker_path = $2,
                 harness_path = $3
             WHERE id = $1
             "#,
-            problem_id,
-            checker_rel,
-            harness_rel,
         )
+        .bind(problem_id)
+        .bind(&checker_rel)
+        .bind(&harness_rel)
         .execute(&mut *tx)
         .await
         {
@@ -1841,13 +2047,390 @@ async fn upload_problem_to_group(
         }
     }
 
-    let resolved_category_id = match category_id {
+    Ok(StoredNewProblem {
+        problem_id,
+        slug: saved_slug,
+        problem_dir,
+        has_custom_checker: checker_rel.is_some(),
+        test_count: unpacked.tests.len() as i64,
+        max_points,
+        stored_languages,
+    })
+}
+
+async fn create_bank_problem(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    multipart: Multipart,
+) -> Result<(StatusCode, Json<BankProblemDto>), ApiError> {
+    let parsed = parse_problem_multipart(multipart).await?;
+    let mut tx = state.db.begin().await.map_err(|err| {
+        error!(error = %err, "Błąd otwarcia transakcji przy dodawaniu zadania do bazy");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+    })?;
+
+    let stored = store_parsed_problem_in_tx(&state, &mut tx, user.id, &parsed).await?;
+    let dto = match load_bank_problem(&mut tx, stored.problem_id, &user).await {
+        Ok(dto) => dto,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stored.problem_dir).await;
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = tx.commit().await {
+        error!(error = %err, "Błąd zatwierdzania transakcji dodawania zadania do bazy");
+        let _ = fs::remove_dir_all(&stored.problem_dir).await;
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Nie udało się zatwierdzić zapisu zadania",
+        ));
+    }
+
+    info!(
+        problem_id = stored.problem_id,
+        slug = %stored.slug,
+        is_shared = parsed.is_shared,
+        test_count = stored.test_count,
+        "Dodano nowe zadanie bezpośrednio do bazy zadań"
+    );
+
+    Ok((StatusCode::CREATED, Json(dto)))
+}
+
+async fn set_problem_visibility(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(problem_id): Path<i32>,
+    Json(payload): Json<SetProblemVisibilityRequest>,
+) -> Result<Json<BankProblemDto>, ApiError> {
+    let mut tx = state.db.begin().await.map_err(|err| {
+        error!(problem_id, error = %err, "Błąd otwarcia transakcji zmiany widoczności zadania");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+    })?;
+
+    let updated = sqlx::query("UPDATE problems SET is_shared = $2 WHERE id = $1")
+        .bind(problem_id)
+        .bind(payload.is_shared)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            error!(problem_id, error = %err, "Błąd zmiany widoczności zadania w bazie");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Nie udało się zmienić widoczności zadania",
+            )
+        })?;
+
+    if updated.rows_affected() == 0 {
+        return Err(api_error(StatusCode::NOT_FOUND, "Nie znaleziono zadania"));
+    }
+
+    let dto = load_bank_problem(&mut tx, problem_id, &user).await?;
+    tx.commit().await.map_err(|err| {
+        error!(problem_id, error = %err, "Błąd zatwierdzania zmiany widoczności zadania");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+    })?;
+
+    info!(problem_id, is_shared = payload.is_shared, "Zmieniono widoczność zadania w bazie");
+    Ok(Json(dto))
+}
+
+async fn copy_problem_to_bank(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(problem_id): Path<i32>,
+) -> Result<(StatusCode, Json<BankProblemDto>), ApiError> {
+    #[derive(sqlx::FromRow)]
+    struct SourceProblemRow {
+        title: String,
+        statement: String,
+        time_limit_ms: i32,
+        memory_limit_kb: i32,
+        eval_mode: String,
+        checker_path: Option<String>,
+        harness_path: Option<String>,
+        starter_code: String,
+        max_submissions_per_user: Option<i32>,
+        allowed_languages: Option<Vec<String>>,
+    }
+
+    #[derive(sqlx::FromRow)]
+    struct SourceGroupRow {
+        id: i64,
+        number: i32,
+        name: String,
+        points: i32,
+    }
+
+    #[derive(sqlx::FromRow)]
+    struct SourceTestRow {
+        ordinal: i32,
+        name: String,
+        input_path: String,
+        expected_output_path: String,
+        is_sample: bool,
+        group_id: i64,
+    }
+
+    let db_err = |err: sqlx::Error| {
+        error!(problem_id, error = %err, "Błąd kopiowania zadania w bazie");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się skopiować zadania")
+    };
+
+    let mut tx = state.db.begin().await.map_err(db_err)?;
+
+    let src = sqlx::query_as::<_, SourceProblemRow>(
+        r#"
+        SELECT title, statement, time_limit_ms, memory_limit_kb, eval_mode,
+               checker_path, harness_path, starter_code, max_submissions_per_user, allowed_languages
+        FROM problems
+        WHERE id = $1 AND ($2 OR owner_id = $3 OR is_shared)
+        "#,
+    )
+    .bind(problem_id)
+    .bind(user.is_admin)
+    .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_err)?
+    .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Nie znaleziono zadania"))?;
+
+    let src_groups = sqlx::query_as::<_, SourceGroupRow>(
+        "SELECT id, number, name, points FROM test_groups WHERE problem_id = $1 ORDER BY number ASC",
+    )
+    .bind(problem_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db_err)?;
+
+    let src_tests = sqlx::query_as::<_, SourceTestRow>(
+        r#"
+        SELECT ordinal, name, input_path, expected_output_path, is_sample, group_id
+        FROM test_cases
+        WHERE problem_id = $1
+        ORDER BY ordinal ASC
+        "#,
+    )
+    .bind(problem_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db_err)?;
+
+    let suffix = " (kopia)";
+    let max_base_chars = 255usize.saturating_sub(suffix.chars().count());
+    let base_title: String = src.title.chars().take(max_base_chars).collect();
+    let new_title = format!("{base_title}{suffix}");
+
+    let (new_problem_id, new_slug) = insert_problem_row(
+        &mut tx,
+        None,
+        &new_title,
+        &src.statement,
+        src.time_limit_ms,
+        src.memory_limit_kb,
+        &src.eval_mode,
+        &src.starter_code,
+        &src.allowed_languages,
+        src.max_submissions_per_user,
+        user.id,
+        false,
+    )
+    .await?;
+
+    fs::create_dir_all(&state.problems_dir).await.map_err(|err| {
+        error!(error = %err, "Błąd tworzenia katalogu zadań podczas kopiowania");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Nie udało się skopiować plików zadania")
+    })?;
+    let new_problem_dir = state.problems_dir.join(new_problem_id.to_string());
+    if let Err(err) = fs::create_dir(&new_problem_dir).await {
+        error!(error = %err, path = %new_problem_dir.display(), "Błąd tworzenia katalogu kopii zadania");
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Nie udało się utworzyć katalogu kopii zadania",
+        ));
+    }
+
+    let copy_res: Result<()> = async {
+        let mut checker_rel = None;
+        let mut harness_rel = None;
+
+        if let Some(rel) = &src.checker_path {
+            let bytes = crate::sandbox::read_verified_problem_file(
+                &state.problems_dir,
+                rel,
+                MAX_SINGLE_UNPACKED_BYTES,
+            )
+            .await?;
+            fs::write(new_problem_dir.join("checker.cpp"), &bytes).await?;
+            checker_rel = Some(format!("{new_problem_id}/checker.cpp"));
+        }
+
+        if let Some(rel) = &src.harness_path {
+            let bytes = crate::sandbox::read_verified_problem_file(
+                &state.problems_dir,
+                rel,
+                MAX_SINGLE_UNPACKED_BYTES,
+            )
+            .await?;
+            fs::write(new_problem_dir.join("harness.c"), &bytes).await?;
+            harness_rel = Some(format!("{new_problem_id}/harness.c"));
+        }
+
+        if checker_rel.is_some() || harness_rel.is_some() {
+            sqlx::query("UPDATE problems SET checker_path = $2, harness_path = $3 WHERE id = $1")
+                .bind(new_problem_id)
+                .bind(&checker_rel)
+                .bind(&harness_rel)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        let mut group_map = HashMap::new();
+        for g in &src_groups {
+            let new_gid: i64 = sqlx::query_scalar(
+                "INSERT INTO test_groups (problem_id, number, name, points) VALUES ($1, $2, $3, $4) RETURNING id",
+            )
+            .bind(new_problem_id)
+            .bind(g.number)
+            .bind(&g.name)
+            .bind(g.points)
+            .fetch_one(&mut *tx)
+            .await?;
+            group_map.insert(g.id, new_gid);
+        }
+
+        for tc in &src_tests {
+            let in_bytes = crate::sandbox::read_verified_problem_file(
+                &state.problems_dir,
+                &tc.input_path,
+                MAX_SINGLE_UNPACKED_BYTES,
+            )
+            .await?;
+            let out_bytes = crate::sandbox::read_verified_problem_file(
+                &state.problems_dir,
+                &tc.expected_output_path,
+                MAX_SINGLE_UNPACKED_BYTES,
+            )
+            .await?;
+
+            let in_rel = format!("{new_problem_id}/{}.in", tc.ordinal);
+            let out_rel = format!("{new_problem_id}/{}.out", tc.ordinal);
+            fs::write(new_problem_dir.join(format!("{}.in", tc.ordinal)), &in_bytes).await?;
+            fs::write(new_problem_dir.join(format!("{}.out", tc.ordinal)), &out_bytes).await?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO test_cases (problem_id, ordinal, name, input_path, expected_output_path, is_sample, group_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                "#,
+            )
+            .bind(new_problem_id)
+            .bind(tc.ordinal)
+            .bind(&tc.name)
+            .bind(&in_rel)
+            .bind(&out_rel)
+            .bind(tc.is_sample)
+            .bind(group_map[&tc.group_id])
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = copy_res {
+        error!(problem_id, error = %err, "Błąd kopiowania plików lub testów zadania");
+        let _ = fs::remove_dir_all(&new_problem_dir).await;
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Nie udało się skopiować plików testowych zadania",
+        ));
+    }
+
+    let dto = match load_bank_problem(&mut tx, new_problem_id, &user).await {
+        Ok(dto) => dto,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&new_problem_dir).await;
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = tx.commit().await {
+        error!(error = %err, "Błąd zatwierdzania kopii zadania");
+        let _ = fs::remove_dir_all(&new_problem_dir).await;
+        return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych"));
+    }
+
+    info!(
+        source_problem_id = problem_id,
+        new_problem_id,
+        slug = %new_slug,
+        "Skopiowano zadanie do prywatnej bazy użytkownika"
+    );
+
+    Ok((StatusCode::CREATED, Json(dto)))
+}
+
+async fn upload_problem_to_group(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(group_id): Path<i32>,
+    multipart: Multipart,
+) -> Result<(StatusCode, Json<GroupProblemDto>), ApiError> {
+    let group_exists = sqlx::query_scalar!(
+        r#"SELECT EXISTS(SELECT 1 FROM groups WHERE id = $1) AS "exists!""#,
+        group_id
+    )
+    .fetch_one(&state.db)
+    .await
+    .map_err(|err| {
+        error!(error = %err, "Błąd sprawdzania grupy przy wgrywaniu zadania");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+    })?;
+
+    if !group_exists {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "Wybrana grupa nie istnieje",
+        ));
+    }
+
+    let parsed = parse_problem_multipart(multipart).await?;
+
+    let mut tx = state.db.begin().await.map_err(|err| {
+        error!(error = %err, "Błąd otwarcia transakcji przy dodawaniu zadania");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
+    })?;
+
+    let stored = store_parsed_problem_in_tx(&state, &mut tx, user.id, &parsed).await?;
+
+    let order = match parsed.display_order {
+        Some(o) => o,
+        None => match sqlx::query_scalar::<_, i32>(
+            "SELECT (COALESCE(MAX(display_order), 0) + 1)::int4 FROM group_problems WHERE group_id = $1",
+        )
+        .bind(group_id)
+        .fetch_one(&mut *tx)
+        .await
+        {
+            Ok(next) => next,
+            Err(err) => {
+                error!(error = %err, "Błąd wyliczania display_order");
+                let _ = fs::remove_dir_all(&stored.problem_dir).await;
+                return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych"));
+            }
+        },
+    };
+
+    let resolved_category_id = match parsed.category_id {
         Some(cid) => cid,
         None => match resolve_default_category_id(&mut tx, group_id).await {
             Ok(cid) => cid,
             Err(err) => {
                 error!(error = %err, "Błąd wyznaczania kategorii domyślnej");
-                let _ = fs::remove_dir_all(&problem_dir).await;
+                let _ = fs::remove_dir_all(&stored.problem_dir).await;
                 return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych"));
             }
         },
@@ -1858,16 +2441,16 @@ async fn upload_problem_to_group(
          VALUES ($1, $2, $3, $4, $5) RETURNING category_id",
     )
     .bind(group_id)
-    .bind(problem_id)
+    .bind(stored.problem_id)
     .bind(order)
     .bind(resolved_category_id)
-    .bind(due_date)
+    .bind(parsed.due_date)
     .fetch_one(&mut *tx)
     .await
     {
         Ok(category_id) => category_id,
         Err(err) => {
-            let _ = fs::remove_dir_all(&problem_dir).await;
+            let _ = fs::remove_dir_all(&stored.problem_dir).await;
             if err.as_database_error().and_then(|db_err| db_err.constraint())
                 == Some("group_problems_category_fkey")
             {
@@ -1883,39 +2466,40 @@ async fn upload_problem_to_group(
 
     if let Err(err) = tx.commit().await {
         error!(error = %err, "Błąd zatwierdzania transakcji dodawania zadania");
-        let _ = fs::remove_dir_all(&problem_dir).await;
+        let _ = fs::remove_dir_all(&stored.problem_dir).await;
         return Err(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Nie udało się zatwierdzić zapisu zadania",
         ));
     }
 
-    let test_count = unpacked.tests.len() as i64;
     info!(
-        problem_id,
+        problem_id = stored.problem_id,
         group_id,
-        slug = %base_slug,
-        test_count,
-        "Dodano nowe zadanie z paczki ZIP i przypisano do grupy"
+        slug = %stored.slug,
+        test_count = stored.test_count,
+        "Dodano nowe zadanie i przypisano do grupy"
     );
 
     Ok((
         StatusCode::CREATED,
         Json(GroupProblemDto {
-            id: problem_id,
-            slug: base_slug,
-            title,
-            eval_mode,
-            has_custom_checker: checker_rel.is_some(),
-            time_limit_ms,
-            memory_limit_kb,
-            test_count,
-            max_points,
+            id: stored.problem_id,
+            slug: stored.slug,
+            title: parsed.title,
+            eval_mode: parsed.eval_mode,
+            has_custom_checker: stored.has_custom_checker,
+            time_limit_ms: parsed.time_limit_ms,
+            memory_limit_kb: parsed.memory_limit_kb,
+            test_count: stored.test_count,
+            max_points: stored.max_points,
             display_order: order,
             category_id,
-            due_date,
-            max_submissions_per_user: None,
-            allowed_languages: stored_languages,
+            due_date: parsed.due_date,
+            max_submissions_per_user: parsed.max_submissions_per_user,
+            allowed_languages: stored.stored_languages,
+            is_shared: parsed.is_shared,
+            can_edit: true,
             user_submission_count: 0,
             user_solved: false,
             user_last_status: None,
@@ -2824,6 +3408,215 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
+
+            // Baza zadań: prywatna vs publiczna, tworzenie bez grupy, zmiana widoczności, kopiowanie i usuwanie
+            let instructor2_id: i32 = sqlx::query_scalar(
+                "INSERT INTO users (username, password_hash, is_instructor) VALUES ('cw2', 'x', TRUE) RETURNING id",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, NOW() + INTERVAL '1 hour')",
+            )
+            .bind(Sha256::digest(b"cw2-token").to_vec())
+            .bind(instructor2_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            // Student nie ma dostępu do bazy zadań prowadzących
+            assert_eq!(
+                crate::api::build_router(state.clone())
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/admin/problems")
+                            .header("cookie", "pw_session=st-token")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+
+            // Ćwiczeniowiec 1 tworzy zadanie w bazie prywatnej przez POST /api/admin/problems (multipart)
+            let boundary = "----pwjudgebanktest";
+            let multipart_body = |title: &str, shared: bool| {
+                format!(
+                    "--{b}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\n{title}\r\n\
+                     --{b}\r\nContent-Disposition: form-data; name=\"statement_md\"\r\n\r\nOpis zadania\r\n\
+                     --{b}\r\nContent-Disposition: form-data; name=\"is_shared\"\r\n\r\n{shared}\r\n\
+                     --{b}--\r\n",
+                    b = boundary,
+                    title = title,
+                    shared = if shared { "true" } else { "false" }
+                )
+            };
+
+            let create_priv_resp = crate::api::build_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/admin/problems")
+                        .header("cookie", "pw_session=cw-token")
+                        .header(
+                            "content-type",
+                            format!("multipart/form-data; boundary={boundary}"),
+                        )
+                        .body(axum::body::Body::from(multipart_body("Kolokwium Drzewa", false)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(create_priv_resp.status(), StatusCode::CREATED);
+            let priv_bytes = axum::body::to_bytes(create_priv_resp.into_body(), 65536)
+                .await
+                .unwrap();
+            let priv_json: Value = serde_json::from_slice(&priv_bytes).unwrap();
+            let cw1_priv_id = priv_json["id"].as_i64().unwrap() as i32;
+            assert_eq!(priv_json["is_shared"], false);
+            assert_eq!(priv_json["can_edit"], true);
+            assert_eq!(priv_json["owner_username"], "cw");
+
+            // Ćwiczeniowiec 2 tworzy własne prywatne zadanie o tym samym tytule (automatyczna deduplikacja slugu)
+            let create_priv2_resp = crate::api::build_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/admin/problems")
+                        .header("cookie", "pw_session=cw2-token")
+                        .header(
+                            "content-type",
+                            format!("multipart/form-data; boundary={boundary}"),
+                        )
+                        .body(axum::body::Body::from(multipart_body("Kolokwium Drzewa", false)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(create_priv2_resp.status(), StatusCode::CREATED);
+
+            // Ćwiczeniowiec 2 NIE widzi prywatnego zadania ćwiczeniowca 1 ani nie może go skopiować
+            let cw2_list_resp = crate::api::build_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/admin/problems")
+                        .header("cookie", "pw_session=cw2-token")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cw2_list_resp.status(), StatusCode::OK);
+            let cw2_list: Vec<Value> = serde_json::from_slice(
+                &axum::body::to_bytes(cw2_list_resp.into_body(), 65536)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(!cw2_list.iter().any(|p| p["id"] == cw1_priv_id));
+
+            let forbidden_copy = crate::api::build_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/admin/problems/{cw1_priv_id}/copy"))
+                        .header("cookie", "pw_session=cw2-token")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(forbidden_copy.status(), StatusCode::FORBIDDEN);
+
+            // Ćwiczeniowiec 1 udostępnia swoje zadanie w bazie publicznej
+            let share_resp = crate::api::build_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/api/admin/problems/{cw1_priv_id}/visibility"))
+                        .header("cookie", "pw_session=cw-token")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(r#"{"is_shared":true}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(share_resp.status(), StatusCode::OK);
+
+            // Teraz ćwiczeniowiec 2 widzi je w bazie publicznej (jako nieedytowalne), nie może go usunąć,
+            // ale może skopiować do własnej bazy prywatnej
+            let cw2_list_after = crate::api::build_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/admin/problems")
+                        .header("cookie", "pw_session=cw2-token")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let cw2_items: Vec<Value> = serde_json::from_slice(
+                &axum::body::to_bytes(cw2_list_after.into_body(), 65536)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let shared_entry = cw2_items.iter().find(|p| p["id"] == cw1_priv_id).unwrap();
+            assert_eq!(shared_entry["is_shared"], true);
+            assert_eq!(shared_entry["can_edit"], false);
+
+            let forbidden_del = crate::api::build_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/api/admin/problems/{cw1_priv_id}"))
+                        .header("cookie", "pw_session=cw2-token")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(forbidden_del.status(), StatusCode::FORBIDDEN);
+
+            let copy_ok = crate::api::build_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/admin/problems/{cw1_priv_id}/copy"))
+                        .header("cookie", "pw_session=cw2-token")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(copy_ok.status(), StatusCode::CREATED);
+            let copied_json: Value = serde_json::from_slice(
+                &axum::body::to_bytes(copy_ok.into_body(), 65536)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let copied_id = copied_json["id"].as_i64().unwrap() as i32;
+            assert_eq!(copied_json["is_shared"], false);
+            assert_eq!(copied_json["can_edit"], true);
+            assert_eq!(copied_json["owner_id"], instructor2_id);
+
+            // Ćwiczeniowiec 2 usuwa własną kopię z bazy prywatnej
+            let del_copy = crate::api::build_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/api/admin/problems/{copied_id}"))
+                        .header("cookie", "pw_session=cw2-token")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(del_copy.status(), StatusCode::OK);
         }
 
         // Sprzątanie

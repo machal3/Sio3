@@ -1,5 +1,6 @@
 import {
   Download,
+  Eye,
   FolderPlus,
   Pencil,
   Plus,
@@ -8,6 +9,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
 import { BackLink } from "../components/BackLink";
 import {
   createTest,
@@ -37,15 +39,19 @@ interface EditorState {
   defaultGroup: number;
 }
 
-/** Strona „Testy i grupy” zadania (`/groups/:slug/problems/:id/tests`). */
+/** Strona „Testy i grupy” zadania (`/groups/:slug/problems/:id/tests` lub `/bank/problems/:id/tests`). */
 export function ProblemTestsPage({
   problemId,
   problemTitle,
   backPath,
+  previewPath,
+  editPath,
 }: {
   problemId: number;
   problemTitle: string;
   backPath: string;
+  previewPath?: string;
+  editPath?: string;
 }) {
   const [data, setData] = useState<ProblemTests | null>(null);
   const [error, setError] = useState("");
@@ -119,21 +125,40 @@ export function ProblemTestsPage({
 
   return (
     <section className="mx-auto w-full max-w-6xl space-y-5 px-4 py-6 sm:px-6">
-      <header className="flex flex-wrap items-center gap-3">
-        {/* W edytorze testu „Wróć” wraca do listy testów, a nie do grupy. */}
-        {editor ? (
-          <BackLink onClick={() => setEditor(null)} />
-        ) : (
-          <BackLink to={backPath} />
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3">
+          {/* W edytorze testu „Wróć” wraca do listy testów, a nie do grupy. */}
+          {editor ? (
+            <BackLink onClick={() => setEditor(null)} />
+          ) : (
+            <BackLink to={backPath} />
+          )}
+          <h1 className="min-w-0 truncate text-[15px] font-semibold tracking-tight text-ink">
+            {editor
+              ? editor.test
+                ? `Edycja testu #${editor.test.ordinal}`
+                : "Nowy test"
+              : "Testy i grupy"}{" "}
+            <span className="font-normal text-ink-muted">· {problemTitle}</span>
+          </h1>
+        </div>
+
+        {!editor && (previewPath || editPath) && (
+          <div className="flex items-center gap-2">
+            {previewPath && (
+              <Link to={previewPath} className="btn-secondary !h-8 !text-xs">
+                <Eye className="size-3.5 text-ink-muted" />
+                <span>Podgląd</span>
+              </Link>
+            )}
+            {editPath && (
+              <Link to={editPath} className="btn-secondary !h-8 !text-xs">
+                <Pencil className="size-3.5 text-ink-muted" />
+                <span>Edytuj treść i limity</span>
+              </Link>
+            )}
+          </div>
         )}
-        <h1 className="min-w-0 truncate text-[15px] font-semibold tracking-tight text-ink">
-          {editor
-            ? editor.test
-              ? `Edycja testu #${editor.test.ordinal}`
-              : "Nowy test"
-            : "Testy i grupy"}{" "}
-          <span className="font-normal text-ink-muted">· {problemTitle}</span>
-        </h1>
       </header>
 
       <div className="space-y-5">

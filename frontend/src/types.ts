@@ -35,6 +35,15 @@ export interface ProblemSummary {
   max_points: number;
 }
 
+export interface BankProblem extends ProblemSummary {
+  owner_id: number | null;
+  owner_username: string | null;
+  is_shared: boolean;
+  can_edit: boolean;
+  group_count: number;
+  created_at: string;
+}
+
 export interface ProblemTestCaseInfo {
   id: number;
   ordinal: number;
@@ -168,6 +177,8 @@ export interface GroupProblem extends ProblemSummary, GroupTaskOrganization {
   display_order?: number;
   max_submissions_per_user?: number | null;
   allowed_languages?: LanguageId[] | null;
+  is_shared?: boolean;
+  can_edit?: boolean;
   user_submission_count?: number;
   user_solved?: boolean;
   user_last_status?: VerdictStatus | null;

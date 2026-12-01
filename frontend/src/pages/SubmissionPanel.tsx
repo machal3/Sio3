@@ -1,7 +1,7 @@
-import { BackLink } from "../components/BackLink";
 import { ArrowUpRight, BookOpen, ChevronDown, Code2, Search } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { BackLink } from "../components/BackLink";
 import { ProblemProgressBadge } from "../components/ProblemProgressBadge";
 import { ProblemStatement } from "../components/ProblemStatement";
 import { problemPath, solutionPath } from "../navigation";
@@ -88,10 +88,6 @@ export function SubmissionPanel({
 
   return (
     <section className="mx-auto w-full max-w-6xl space-y-4 px-4 py-6 sm:px-6">
-      <nav aria-label="Nawigacja">
-        <BackLink to={backPath} />
-      </nav>
-
       {explicitRequested && (
         <p
           role="alert"
@@ -144,7 +140,14 @@ function SelectedSolution({
   theme: ThemeMode;
 }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const { problem, error } = useProblemDetail(problemId);
+  // Wejście z treści zadania wraca do treści, a z zakładki „Wyślij” do listy zadań.
+  const returnPath = location.state?.fromStatement
+    ? problemPath(problemId, group?.slug)
+    : group
+      ? solutionPath(group.slug)
+      : backPath;
   const [statementOpen, setStatementOpen] = useState(readInitialPaneOpen);
   const [usedSubmissions, setUsedSubmissions] = useState<number | null>(null);
 
@@ -182,7 +185,7 @@ function SelectedSolution({
     <>
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
-          <BackLink to={backPath} />
+          <BackLink to={returnPath} />
 
           {group && group.problems.length > 0 ? (
             <div className="relative min-w-0 flex-1 sm:max-w-md">

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useLocation } from "react-router-dom";
-import { fetchSubmissionDetail, submitSolution } from "../api";
+import { useLocation, useNavigate } from "react-router-dom";
+import { submitSolution } from "../api";
 import { CodeWorkspace } from "../components/CodeWorkspace";
 import {
   resolveEffectiveLanguages,
@@ -10,12 +10,11 @@ import {
   loadCodeDraft,
   loadLastLanguage,
   recordSubmissionCreated,
-  recordSubmissionEvaluated,
   saveCodeDraft,
   saveLastLanguage,
   type ThemeMode,
 } from "../storage";
-import type { LanguageId, ProblemDetail, SubmissionDetail } from "../types";
+import type { LanguageId, ProblemDetail } from "../types";
 
 interface ProblemWorkspacePageProps {
   theme: ThemeMode;
@@ -38,6 +37,7 @@ export function ProblemWorkspacePage({
   onSubmissionCreated,
 }: ProblemWorkspacePageProps) {
   const location = useLocation();
+  const navigate = useNavigate();
   const allowedLanguages = useMemo(
     () =>
       resolveEffectiveLanguages(
@@ -80,13 +80,6 @@ export function ProblemWorkspacePage({
   const [restoredNotice, setRestoredNotice] = useState<string | null>(null);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [activeSubmissionId, setActiveSubmissionId] = useState<number | null>(
-    null
-  );
-  const [activeSubmission, setActiveSubmission] =
-    useState<SubmissionDetail | null>(null);
-  const [loadingSubmission, setLoadingSubmission] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false);
 
   useEffect(() => {
     if (!allowedLanguages.includes(language)) {
@@ -157,10 +150,6 @@ export function ProblemWorkspacePage({
     if (isSubmitting || !code.trim()) return;
     setIsSubmitting(true);
     setError(null);
-    setDrawerOpen(true);
-    setLoadingSubmission(true);
-    setActiveSubmission(null);
-    setActiveSubmissionId(null);
 
     try {
       const created = await submitSolution(
@@ -171,17 +160,16 @@ export function ProblemWorkspacePage({
       );
       recordSubmissionCreated(problem.id, created.id);
       onSubmissionCreated?.();
-      setActiveSubmissionId(created.id);
+      // Postęp sprawdzania (kompilacja, kolejne testy) pokazuje na żywo widok zgłoszenia.
+      navigate(`/submissions/${created.id}`);
     } catch (err: unknown) {
-      setLoadingSubmission(false);
-      setDrawerOpen(false);
       setError(
         err instanceof Error ? err.message : "Nie udało się wysłać zgłoszenia."
       );
     } finally {
       setIsSubmitting(false);
     }
-  }, [problem.id, isSubmitting, code, groupId, language, onSubmissionCreated]);
+  }, [problem.id, isSubmitting, code, groupId, language, onSubmissionCreated, navigate]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -197,51 +185,6 @@ export function ProblemWorkspacePage({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [handleSubmit]);
-
-  useEffect(() => {
-    if (activeSubmissionId === null) return;
-
-    let cancelled = false;
-    let timerId: number | undefined;
-
-    const pollOnce = async () => {
-      try {
-        const detail = await fetchSubmissionDetail(activeSubmissionId);
-        if (cancelled) return;
-        setActiveSubmission(detail);
-        setLoadingSubmission(false);
-
-        const inProgress =
-          detail.status === "PENDING" ||
-          detail.status === "QUEUED" ||
-          detail.status === "RUNNING";
-
-        if (inProgress) {
-          timerId = window.setTimeout(pollOnce, 800);
-        } else {
-          recordSubmissionEvaluated(
-            detail.problem_id,
-            detail.id,
-            detail.status
-          );
-        }
-      } catch (err: unknown) {
-        if (!cancelled) {
-          setLoadingSubmission(false);
-          if (err instanceof Error) {
-            setError(err.message);
-          }
-        }
-      }
-    };
-
-    void pollOnce();
-
-    return () => {
-      cancelled = true;
-      if (timerId !== undefined) window.clearTimeout(timerId);
-    };
-  }, [activeSubmissionId]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -276,11 +219,6 @@ export function ProblemWorkspacePage({
         onChange={handleCodeChange}
         onReset={handleReset}
         onSubmit={() => void handleSubmit()}
-        drawerOpen={drawerOpen}
-        onOpenDrawer={() => setDrawerOpen(true)}
-        onCloseDrawer={() => setDrawerOpen(false)}
-        activeSubmission={activeSubmission}
-        loadingSubmission={loadingSubmission}
       />
     </div>
   );

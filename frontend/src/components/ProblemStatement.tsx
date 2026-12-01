@@ -53,7 +53,7 @@ export function ProblemStatement({
   const showGroups = problem.groups.some((g) => g.test_count > 1 || g.name);
 
   return (
-    <article className={compact ? "p-4 sm:p-5 space-y-5" : "p-6 sm:p-8 space-y-6"}>
+    <article className={compact ? "p-4 sm:p-5 space-y-5" : "p-6 sm:p-10 space-y-7"}>
       <header className="border-b border-line pb-4">
         <h1
           className={
@@ -65,7 +65,7 @@ export function ProblemStatement({
           {problem.title}
         </h1>
 
-        <dl className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs text-ink-soft tabular-nums">
+        <dl className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[13px] text-ink-soft tabular-nums">
           <div className="inline-flex items-center gap-1.5">
             <dt className="text-ink-muted">Czas:</dt>
             <dd className="font-medium text-ink">{formatTimeLimit(problem.time_limit_ms)}</dd>
@@ -103,16 +103,19 @@ export function ProblemStatement({
         </dl>
       </header>
 
-      <MarkdownContent source={markdownSource} className="text-[14.5px]" />
+      <MarkdownContent
+        source={markdownSource}
+        className={compact ? "text-[14.5px]" : "text-[15.5px]"}
+      />
 
       {problem.max_points > 0 && (
-        <section aria-labelledby="scoring-title" className="space-y-2 text-sm">
-          <h2 id="scoring-title" className="text-sm font-semibold text-ink">
+        <section aria-labelledby="scoring-title" className="space-y-3 border-t border-line pt-6 text-sm">
+          <h2 id="scoring-title" className="text-base font-semibold tracking-tight text-ink">
             Ocenianie
           </h2>
           {showGroups && (
             <div className="overflow-x-auto">
-              <table className="w-full max-w-md text-left text-xs tabular-nums">
+              <table className="w-full max-w-md text-left text-[13px] tabular-nums">
                 <thead className="text-ink-muted">
                   <tr className="border-b border-line">
                     <th className="py-1.5 pr-4 font-medium">Podzadanie</th>
@@ -132,7 +135,7 @@ export function ProblemStatement({
               </table>
             </div>
           )}
-          <p className="text-xs leading-relaxed text-ink-muted">
+          <p className="text-[13px] leading-relaxed text-ink-muted">
             {showGroups
               ? "Punkty za podzadanie otrzymasz tylko wtedy, gdy rozwiązanie przejdzie wszystkie jego testy. Po pierwszym niezaliczonym teście pozostałe testy podzadania nie są sprawdzane."
               : "Punkty otrzymasz tylko wtedy, gdy rozwiązanie przejdzie wszystkie testy."}
@@ -141,8 +144,8 @@ export function ProblemStatement({
       )}
 
       {samples.length > 0 && (
-        <section className="space-y-3.5 border-t border-line pt-5">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
+        <section className="space-y-3.5 border-t border-line pt-6">
+          <h2 className="text-base font-semibold tracking-tight text-ink">
             {samples.length > 1 ? "Przykłady" : "Przykład"}
           </h2>
 
@@ -185,7 +188,7 @@ export function ProblemStatement({
                         )}
                       </button>
                     </div>
-                    <pre className="overflow-x-auto p-3 text-xs leading-relaxed text-ink">
+                    <pre className="overflow-x-auto p-3 text-[13px] leading-relaxed text-ink">
                       {rawInput.trimEnd() || " "}
                     </pre>
                   </div>
@@ -216,7 +219,7 @@ export function ProblemStatement({
                         )}
                       </button>
                     </div>
-                    <pre className="overflow-x-auto p-3 text-xs leading-relaxed text-ink">
+                    <pre className="overflow-x-auto p-3 text-[13px] leading-relaxed text-ink">
                       {rawOutput.trimEnd() || " "}
                     </pre>
                   </div>

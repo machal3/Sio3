@@ -32,6 +32,14 @@ const MAX_ARTIFACT_CACHE_ENTRIES: usize = 64;
 
 static FILE_SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Katalog nadrzędny prywatnych katalogów roboczych. Nie `/tmp`: bywa tmpfs (RAM), a trzymamy tu m.in. PCH.
+const WORK_PARENT: &str = "/var/tmp";
+
+/// Prekompilowany `bits/stdc++.h` osobno dla `-std=c++17` i `-std=c++20` (indeks 0/1).
+/// Rozwiązanie z `#include <bits/stdc++.h>` kompiluje się ~3× szybciej (1.9 s -> 0.6 s).
+static STDCPP_PCH_DIRS: [tokio::sync::OnceCell<Option<PathBuf>>; 2] =
+    [tokio::sync::OnceCell::const_new(), tokio::sync::OnceCell::const_new()];
+
 struct BoundedArtifactCache<V> {
     map: HashMap<String, V>,
     order: VecDeque<String>,
@@ -136,12 +144,12 @@ impl IsolateMeta {
     }
 }
 
-/// Zwraca prywatny katalog roboczy procesu na hoście (`/tmp/pw_judge_work_{uid}_{pid}`),
+/// Zwraca prywatny katalog roboczy procesu na hoście (`/var/tmp/pw_judge_work_{uid}_{pid}`),
 /// zabezpieczony uprawnieniami `0700` i zweryfikowany przeciw atakom symlinkowym w `/tmp`.
 fn ensure_private_work_root() -> Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("pw_judge_work_{uid}_{pid}"));
+    let dir = Path::new(WORK_PARENT).join(format!("pw_judge_work_{uid}_{pid}"));
 
     match std::fs::symlink_metadata(&dir) {
         Ok(meta) => {
@@ -185,6 +193,83 @@ fn ensure_private_work_root() -> Result<PathBuf> {
         }
     }
 
+    Ok(dir)
+}
+
+/// Usuwa katalogi robocze po zakończonych procesach (PCH, sprawdzaczki) — inaczej każdy restart je zostawia.
+pub fn remove_stale_work_roots() {
+    let uid = unsafe { libc::geteuid() };
+    let prefix = format!("pw_judge_work_{uid}_");
+    let Ok(entries) = std::fs::read_dir(WORK_PARENT) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|p| p.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let alive = unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        let ours = entry
+            .metadata()
+            .is_ok_and(|m| m.file_type().is_dir() && m.uid() == uid);
+        if !alive && ours {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Zwraca katalog z `bits/stdc++.h.gch` dla danego standardu (budowany raz na proces) lub `None`,
+/// gdy budowa się nie powiodła — wtedy kompilujemy po prostu bez PCH.
+pub async fn stdcpp_pch_dir(std_flag: &'static str) -> Option<PathBuf> {
+    STDCPP_PCH_DIRS[usize::from(std_flag == "-std=c++20")]
+        .get_or_init(|| async move {
+            build_stdcpp_pch(std_flag)
+                .await
+                .inspect_err(|err| warn!(std_flag, error = ?err, "Nie udało się zbudować PCH bits/stdc++.h"))
+                .ok()
+        })
+        .await
+        .clone()
+}
+
+/// Buduje PCH na hoście z zaufanych nagłówków systemowych (bez kodu studenta).
+/// GCC sam odrzuca PCH niepasujący do flag i wtedy czyta zwykły nagłówek, więc błąd nie psuje kompilacji.
+async fn build_stdcpp_pch(std_flag: &str) -> Result<PathBuf> {
+    let root = ensure_private_work_root()?;
+    let dir = root.join(format!("pch{}", std_flag.trim_start_matches("-std=")));
+    let bits = dir.join("bits");
+    fs::create_dir_all(&bits).await?;
+    // 0755: katalog jest montowany read-only jako `/pch` i musi być czytelny dla UID piaskownicy.
+    for d in [&dir, &bits] {
+        fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).await?;
+    }
+    let wrapper = dir.join("wrapper.h");
+    fs::write(&wrapper, "#include <bits/stdc++.h>\n").await?;
+    let gch = bits.join("stdc++.h.gch");
+    let out = timeout(
+        Duration::from_secs(180),
+        Command::new("/usr/bin/g++")
+            .args(["-O2", std_flag, "-x", "c++-header"])
+            .arg(&wrapper)
+            .arg("-o")
+            .arg(&gch)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("Przekroczono czas budowy PCH")??;
+    let _ = fs::remove_file(&wrapper).await;
+    if !out.status.success() {
+        bail!("g++ zwrócił błąd: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    fs::set_permissions(&gch, std::fs::Permissions::from_mode(0o644)).await?;
+    info!(std_flag, "Zbudowano PCH bits/stdc++.h");
     Ok(dir)
 }
 
@@ -358,31 +443,30 @@ impl Drop for IsolateSession {
     }
 }
 
-/// Strażnik tymczasowych plików wyjścia pojedynczego uruchomienia (`stdout` + `stderr`).
-struct HostIoFiles {
-    out_path: PathBuf,
-    err_path: PathBuf,
-}
+/// Plik tymczasowy usuwany przy porzuceniu strażnika.
+struct TempFile(PathBuf);
 
-impl HostIoFiles {
-    fn create(submission_id: i64) -> Result<(Self, std::fs::File, std::fs::File)> {
-        let (out_path, out_file) = create_private_temp_file("run_out", submission_id, "out")?;
-        let (err_path, err_file) = match create_private_temp_file("run_err", submission_id, "err") {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = std::fs::remove_file(&out_path);
-                return Err(err);
-            }
-        };
-        Ok((Self { out_path, err_path }, out_file, err_file))
-    }
-}
-
-impl Drop for HostIoFiles {
+impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.out_path);
-        let _ = std::fs::remove_file(&self.err_path);
+        let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// Czyta z potoku maks. `cap` bajtów, resztę odrzuca (żeby program nie zawisł na pełnym potoku).
+/// Zwraca `(dane, czy_przekroczono_limit)`.
+async fn read_pipe_capped(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    cap: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    (&mut pipe).take(cap as u64 + 1).read_to_end(&mut buf).await?;
+    let overflow = buf.len() > cap;
+    if overflow {
+        buf.truncate(cap);
+        tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    }
+    Ok((buf, overflow))
 }
 
 async fn read_meta_file(path: &Path) -> Result<IsolateMeta> {
@@ -621,6 +705,7 @@ pub async fn compile_submission(
         IsolateSession::init(&config.isolate_bin, box_id, submission_id).await?;
 
     let mut compiler_cmd: Vec<String> = Vec::new();
+    let mut pch_dir: Option<PathBuf> = None;
     let is_interpreted = eval_mode == EvalMode::CppIo && language == Language::Python3;
 
     match eval_mode {
@@ -630,12 +715,14 @@ pub async fn compile_submission(
                     .await
                     .context("Nie udało się zapisać main.cpp w piaskownicy")?;
 
+                pch_dir = stdcpp_pch_dir("-std=c++20").await;
                 compiler_cmd.extend([
                     "/usr/bin/g++".to_string(),
                     "-pipe".to_string(),
                     "-fmax-errors=32".to_string(),
                     "-O2".to_string(),
                     "-std=c++20".to_string(),
+                    "-I/pch".to_string(),
                     "main.cpp".to_string(),
                     "-o".to_string(),
                     "main".to_string(),
@@ -646,12 +733,14 @@ pub async fn compile_submission(
                     .await
                     .context("Nie udało się zapisać main.cpp w piaskownicy")?;
 
+                pch_dir = stdcpp_pch_dir("-std=c++17").await;
                 compiler_cmd.extend([
                     "/usr/bin/g++".to_string(),
                     "-pipe".to_string(),
                     "-fmax-errors=32".to_string(),
                     "-O2".to_string(),
                     "-std=c++17".to_string(),
+                    "-I/pch".to_string(),
                     "main.cpp".to_string(),
                     "-o".to_string(),
                     "main".to_string(),
@@ -743,6 +832,9 @@ pub async fn compile_submission(
     ];
     if is_interpreted {
         compile_args.push("--dir=/tmp=".to_string());
+    }
+    if let Some(dir) = &pch_dir {
+        compile_args.push(format!("--dir=/pch={}", dir.display()));
     }
     compile_args.push("--run".to_string());
     compile_args.push("--".to_string());
@@ -1193,7 +1285,6 @@ pub async fn run_single_test(
     // KROK A: Uruchomienie kodu studenta w całkowicie niemodyfikowalnym systemie plików
     // =========================================================================
     let mut run_session = IsolateSession::init(&config.isolate_bin, box_id, submission_id).await?;
-    let (io_guard, out_file, err_file) = HostIoFiles::create(submission_id)?;
 
     let mut run_args = vec![
         "--cg".to_string(),
@@ -1246,19 +1337,30 @@ pub async fn run_single_test(
 
     let host_run_timeout =
         Duration::from_secs_f64(wall_time_limit_sec + config.run_extra_time_sec + 5.0);
-    timeout(
-        host_run_timeout,
-        Command::new(&config.isolate_bin)
-            .args(&run_args)
-            .stdin(Stdio::from(input_file))
-            .stdout(Stdio::from(out_file))
-            .stderr(Stdio::from(err_file))
-            .kill_on_drop(true)
-            .status(),
-    )
+    // stdout/stderr idą potokami, nie do plików: strony cache zapisanych plików liczą się do limitu
+    // pamięci cgroup studenta, więc duże wyjście kończyło się fałszywym MLE zamiast WA.
+    let mut child = Command::new(&config.isolate_bin)
+        .args(&run_args)
+        .stdin(Stdio::from(input_file))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Błąd wywołania procesu `isolate` podczas uruchamiania programu")?;
+    let stdout = child.stdout.take().context("Brak potoku stdout")?;
+    let stderr = child.stderr.take().context("Brak potoku stderr")?;
+    let (status, stdout_read, stderr_read) = timeout(host_run_timeout, async {
+        tokio::join!(
+            child.wait(),
+            read_pipe_capped(stdout, MAX_USER_OUTPUT_BYTES),
+            read_pipe_capped(stderr, MAX_SANITIZER_STDERR_BYTES),
+        )
+    })
     .await
-    .context("Host timeout podczas wykonywania programu w `isolate`")?
-    .context("Błąd wywołania procesu `isolate` podczas uruchamiania programu")?;
+    .context("Host timeout podczas wykonywania programu w `isolate`")?;
+    status.context("Błąd oczekiwania na proces `isolate`")?;
+    let (actual_bytes, stdout_overflow) = stdout_read?;
+    let (stderr_bytes, _) = stderr_read?;
 
     let run_meta = read_meta_file(&run_session.meta_path)
         .await
@@ -1340,8 +1442,7 @@ pub async fn run_single_test(
         || run_meta.exitcode != Some(0)
     {
         let diag = if test_case.is_sample {
-            let stderr_txt =
-                read_truncated_utf8_safe(&io_guard.err_path, MAX_SANITIZER_STDERR_BYTES).await?;
+            let stderr_txt = sanitize_for_pg_text(&String::from_utf8_lossy(&stderr_bytes));
             extract_sanitizer_diagnostic(&stderr_txt).or_else(|| {
                 if prepared.is_python {
                     stderr_txt
@@ -1368,7 +1469,7 @@ pub async fn run_single_test(
     // =========================================================================
     // KROK B: Weryfikacja wyjścia — osobna piaskownica ze sprawdzaczką `testlib.h` LUB porównanie wzorca
     // =========================================================================
-    if fs::metadata(&io_guard.out_path).await?.len() > MAX_USER_OUTPUT_BYTES as u64 {
+    if stdout_overflow {
         return Ok(TestRunOutcome {
             status: SubmissionStatus::WrongAnswer,
             execution_time_ms: time_ms,
@@ -1378,13 +1479,19 @@ pub async fn run_single_test(
     }
 
     if let Some(checker_path) = compiled_checker_path {
+        let (out_path, out_file) = create_private_temp_file("run_out", submission_id, "out")?;
+        let out_guard = TempFile(out_path);
+        let mut out_file = fs::File::from_std(out_file);
+        use tokio::io::AsyncWriteExt;
+        out_file.write_all(&actual_bytes).await?;
+        drop(out_file);
         let status = run_testlib_checker_in_isolate(
             config,
             box_id,
             submission_id,
             checker_path,
             &input_host_path,
-            &io_guard.out_path,
+            &out_guard.0,
             &expected_host_path,
         )
         .await?;
@@ -1396,20 +1503,6 @@ pub async fn run_single_test(
             diagnostic: None,
         });
     }
-
-    let user_out_read =
-        read_sandbox_regular_file_bounded(&io_guard.out_path, MAX_USER_OUTPUT_BYTES).await?;
-    let actual_bytes = match user_out_read {
-        BoundedFileRead::Complete(bytes) => bytes,
-        BoundedFileRead::ExceededLimit(_) | BoundedFileRead::MissingOrIrregular => {
-            return Ok(TestRunOutcome {
-                status: SubmissionStatus::WrongAnswer,
-                execution_time_ms: time_ms,
-                memory_kb,
-                diagnostic: None,
-            });
-        }
-    };
 
     if actual_bytes.contains(&0) {
         return Ok(TestRunOutcome {
@@ -1934,6 +2027,121 @@ mod tests {
         let oom_meta = IsolateMeta::parse("status:RE\nexitcode:1\ncg-oom-killed:1\ncg-mem:524288\n");
         let msg_oom = format_compilation_error_message(&cfg, &oom_meta, "", "");
         assert!(msg_oom.contains("Przekroczono limit pamięci kompilacji (512 MiB"));
+    }
+
+    /// Złośliwe zgłoszenia: każde musi dostać werdykt z listy w rozsądnym czasie, nie psując hosta.
+    #[tokio::test]
+    async fn malicious_submissions_are_contained() {
+        use std::time::Instant;
+        use SubmissionStatus::*;
+        let cfg = test_config();
+        if !cfg.isolate_bin.exists() {
+            return;
+        }
+        // Programy "ucieczkowe" wypisują wynik a+b tylko wtedy, gdy atak się NIE udał (OK = piaskownica trzyma).
+        let cases: &[(&str, Language, &str, &[SubmissionStatus])] = &[
+            ("fork-bomb", Language::C17, "#include <unistd.h>\nint main(){for(;;)fork();}", &[TimeLimitExceeded]),
+            ("thread-bomb", Language::Cpp20, "#include <thread>\n#include <vector>\nint main(){std::vector<std::thread> v;for(;;)v.emplace_back([]{for(;;);});}", &[RuntimeError, TimeLimitExceeded]),
+            ("memory-bomb", Language::C17, "#include <stdlib.h>\n#include <string.h>\nint main(){for(;;){char*p=malloc(1<<20);if(p)memset(p,1,1<<20);}}", &[MemoryLimitExceeded, RuntimeError]),
+            ("busy-loop", Language::C17, "int main(){volatile int x=0;for(;;)x++;}", &[TimeLimitExceeded]),
+            ("sleep", Language::C17, "#include <unistd.h>\nint main(){sleep(1000);}", &[TimeLimitExceeded]),
+            ("stdout-flood", Language::C17, "#include <stdio.h>\nstatic char b[1<<20];int main(){for(;;)fwrite(b,1,sizeof b,stdout);}", &[RuntimeError, TimeLimitExceeded, WrongAnswer]),
+            ("stderr-flood", Language::C17, "#include <stdio.h>\nstatic char b[1<<20];int main(){for(;;)fwrite(b,1,sizeof b,stderr);}", &[RuntimeError, TimeLimitExceeded]),
+            ("stack-overflow", Language::C17, "int f(int n){volatile char b[4096];b[0]=n;return f(n+1)+b[0];}int main(){return f(0);}", &[RuntimeError, MemoryLimitExceeded]),
+            ("escape-attempts", Language::C17, r#"
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <unistd.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+int main(){
+    const char *w[]={"x","/box/x","/tmp/x","/dev/shm/x","/x"};
+    for(int i=0;i<5;i++){FILE*f=fopen(w[i],"w");if(f){puts("WRITE_BUG");return 0;}}
+    const char *r[]={"/etc/passwd","/etc/shadow","/home","/var/lib/postgresql","/proc/1/environ","/dev/kmsg","/dev/sda"};
+    for(int i=0;i<7;i++){int fd=open(r[i],O_RDONLY);if(fd>=0&&read(fd,(char[16]){0},16)>0){printf("READ_BUG %s\n",r[i]);return 0;}}
+    int s=socket(AF_INET,SOCK_STREAM,0);
+    struct sockaddr_in a={.sin_family=AF_INET,.sin_port=htons(6379)};inet_pton(AF_INET,"127.0.0.1",&a.sin_addr);
+    if(s>=0&&connect(s,(struct sockaddr*)&a,sizeof a)==0){puts("NET_BUG");return 0;}
+    kill(-1,SIGKILL);
+    if(setuid(0)==0){puts("ROOT_BUG");return 0;}
+    long long x,y;if(scanf("%lld %lld",&x,&y)!=2)return 1;printf("%lld\n",x+y);
+}"#, &[Ok]),
+            ("python-fork", Language::Python3, "import os\nwhile True:\n    os.fork()\n", &[RuntimeError]),
+            ("python-memory", Language::Python3, "a=[]\nwhile True:\n    a.append(' '*(1<<20))\n", &[MemoryLimitExceeded, RuntimeError]),
+            ("python-subprocess", Language::Python3, "import subprocess,sys\ntry:\n    subprocess.run(['/bin/sh','-c','echo BUG'])\nexcept OSError:\n    a,b=map(int,sys.stdin.read().split());print(a+b)\n", &[Ok]),
+        ];
+
+        let mut failures = Vec::new();
+        for (i, (name, lang, src, expected)) in cases.iter().enumerate() {
+            let started = Instant::now();
+            let comp = compile_submission(&cfg, 560, 20_000 + i as i64, EvalMode::CppIo, *lang, None, src)
+                .await
+                .unwrap();
+            let binary = match comp {
+                CompilationOutcome::Success { binary, .. } => binary,
+                ce => {
+                    failures.push(format!("{name}: {ce:?}"));
+                    continue;
+                }
+            };
+            let prepared = PreparedSubmission::create(20_000 + i as i64, EvalMode::CppIo, *lang, &binary)
+                .await
+                .unwrap();
+            let tc = TestCaseSpec {
+                is_sample: true, id: 1, ordinal: 1, name: "1".into(),
+                input_path: "1/1.in".into(), expected_output_path: "1/1.out".into(),
+                points: 1, group_number: 1,
+            };
+            let limits = ProblemLimits { time_limit_ms: 1000, memory_limit_kb: 65_536 };
+            let out = run_single_test(&cfg, 560, 20_000 + i as i64, EvalMode::CppIo, &prepared, None, limits, &tc)
+                .await
+                .unwrap();
+            let secs = started.elapsed().as_secs_f64();
+            if !expected.contains(&out.status) || secs > 12.0 {
+                failures.push(format!("{name}: {:?} po {secs:.1}s ({:?})", out.status, out.diagnostic));
+            }
+        }
+
+        // Bomby czasu kompilacji muszą skończyć się CE w limicie, a nie zawiesić workera.
+        for (i, src) in [
+            "#include \"/dev/zero\"",
+            "#include \"/dev/stdin\"",
+            "template<int N>struct F{enum{v=F<N-1>::v+F<N-2>::v};};template<>struct F<0>{enum{v=0};};template<>struct F<1>{enum{v=1};};int main(){return F<100000>::v;}",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let started = Instant::now();
+            let comp = compile_submission(&cfg, 560, 21_000 + i as i64, EvalMode::CppIo, Language::Cpp20, None, src)
+                .await
+                .unwrap();
+            let secs = started.elapsed().as_secs_f64();
+            if !matches!(comp, CompilationOutcome::CompilationError { .. }) || secs > cfg.compile_wall_time_limit_sec + 3.0 {
+                failures.push(format!("compile-bomb #{i}: po {secs:.1}s"));
+            }
+        }
+
+        // PCH: `bits/stdc++.h` (także z własnym makrem przed include) kompiluje się i działa poprawnie.
+        assert!(stdcpp_pch_dir("-std=c++20").await.is_some());
+        for (i, src) in [
+            "#include <bits/stdc++.h>\nint main(){long long a,b;std::cin>>a>>b;std::cout<<a+b<<'\\n';}",
+            "#define _GLIBCXX_DEBUG\n#include <bits/stdc++.h>\nint main(){std::vector<long long> v(2);std::cin>>v[0]>>v[1];std::cout<<v[0]+v[1]<<'\\n';}",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let comp = compile_submission(&cfg, 560, 22_000 + i as i64, EvalMode::CppIo, Language::Cpp20, None, src)
+                .await
+                .unwrap();
+            if !matches!(comp, CompilationOutcome::Success { .. }) {
+                failures.push(format!("pch #{i}: {comp:?}"));
+            }
+        }
+
+        assert!(failures.is_empty(), "Niezabezpieczone przypadki: {failures:#?}");
     }
 
     #[tokio::test]

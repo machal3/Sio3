@@ -289,7 +289,7 @@ mod tests {
                 .fetch_all(&mut conn)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![BASELINE_VERSION]);
+        assert_eq!(versions, MIGRATOR.iter().map(|m| m.version).collect::<Vec<_>>());
 
         let rows: Vec<(i64, String, Option<i32>, Option<i32>)> = sqlx::query_as(
             "SELECT id, status, execution_time_ms, memory_kb FROM submissions ORDER BY id ASC",
