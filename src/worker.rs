@@ -1,9 +1,13 @@
-use std::time::Duration;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use sqlx::PgPool;
 use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tokio::task::JoinSet;
+use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::models::{
@@ -11,8 +15,134 @@ use crate::models::{
     SubmissionStatus, TestCaseSpec, TestRunOutcome,
 };
 use crate::queue::RedisQueue;
-use crate::sandbox;
+use crate::sandbox::{self, PreparedSubmission};
 use crate::scoring;
+
+/// Współdzielone metryki elastycznej puli workerów prezentowane m.in. w `/api/health`.
+#[derive(Clone, Debug)]
+pub struct WorkerMetrics {
+    inner: Arc<WorkerMetricsInner>,
+}
+
+#[derive(Debug)]
+struct WorkerMetricsInner {
+    active_workers: AtomicUsize,
+    busy_workers: AtomicUsize,
+    min_workers: usize,
+    max_workers: usize,
+}
+
+impl WorkerMetrics {
+    pub fn new(min_workers: usize, max_workers: usize) -> Self {
+        Self {
+            inner: Arc::new(WorkerMetricsInner {
+                active_workers: AtomicUsize::new(0),
+                busy_workers: AtomicUsize::new(0),
+                min_workers,
+                max_workers,
+            }),
+        }
+    }
+
+    pub fn active_workers(&self) -> usize {
+        self.inner.active_workers.load(Ordering::Acquire)
+    }
+
+    pub fn busy_workers(&self) -> usize {
+        self.inner.busy_workers.load(Ordering::Acquire)
+    }
+
+    pub fn min_workers(&self) -> usize {
+        self.inner.min_workers
+    }
+
+    pub fn max_workers(&self) -> usize {
+        self.inner.max_workers
+    }
+}
+
+/// Strażnik stanu zajętości pojedynczego workera (RAII — odporny na błędy i anulowanie).
+struct BusyWorkerGuard {
+    metrics: WorkerMetrics,
+}
+
+impl BusyWorkerGuard {
+    fn enter(metrics: &WorkerMetrics) -> Self {
+        metrics.inner.busy_workers.fetch_add(1, Ordering::AcqRel);
+        Self {
+            metrics: metrics.clone(),
+        }
+    }
+}
+
+impl Drop for BusyWorkerGuard {
+    fn drop(&mut self) {
+        self.metrics.inner.busy_workers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Pula unikalnych identyfikatorów `box_id` piaskownicy `isolate`.
+/// Gwarantuje, że żadne dwa równoległe workery nigdy nie współdzielą tego samego `box_id` ani UID.
+#[derive(Clone)]
+struct BoxIdPool {
+    available: Arc<Mutex<VecDeque<u32>>>,
+    metrics: WorkerMetrics,
+}
+
+struct BoxLease {
+    box_id: u32,
+    pool: BoxIdPool,
+}
+
+impl BoxIdPool {
+    fn new(start_box_id: u32, max_workers: usize, metrics: WorkerMetrics) -> Self {
+        let mut deque = VecDeque::with_capacity(max_workers);
+        for offset in 0..(max_workers as u32) {
+            deque.push_back(start_box_id + offset);
+        }
+        Self {
+            available: Arc::new(Mutex::new(deque)),
+            metrics,
+        }
+    }
+
+    fn try_acquire(&self) -> Option<BoxLease> {
+        let mut guard = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        let box_id = guard.pop_front()?;
+        self.metrics
+            .inner
+            .active_workers
+            .fetch_add(1, Ordering::AcqRel);
+        Some(BoxLease {
+            box_id,
+            pool: self.clone(),
+        })
+    }
+}
+
+impl Drop for BoxLease {
+    fn drop(&mut self) {
+        self.pool
+            .metrics
+            .inner
+            .active_workers
+            .fetch_sub(1, Ordering::AcqRel);
+        let mut guard = self
+            .pool
+            .available
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.push_back(self.box_id);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WorkerMode {
+    /// Stały worker bazowy — działa przez cały czas życia serwera.
+    Permanent,
+    /// Elastyczny worker powoływany przy spiętrzeniu kolejki i wygaszany po okresie bezczynności.
+    Dynamic { idle_timeout: Duration },
+}
 
 #[derive(sqlx::FromRow)]
 struct ClaimedSubmission {
@@ -57,41 +187,226 @@ pub async fn recover_interrupted_submissions(db: &PgPool) -> Result<i64> {
     Ok(recovered)
 }
 
-/// Główna pętla workera działająca w modelu hybrydowym (Redis `BRPOP` + fallback PostgreSQL).
-pub async fn run_worker(
+/// Uruchamia elastyczną pulę workerów zarządzaną przez autoskaler:
+/// - na starcie powołuje `config.worker_min_count` stałych workerów,
+/// - w razie wzrostu kolejki (nowe zgłoszenia / rejudge) automatycznie dokłada kolejne workery
+///   aż do `config.worker_max_count`,
+/// - po opróżnieniu kolejki nadmiarowe workery wygaszają się po `config.worker_idle_timeout_secs`.
+pub async fn run_worker_pool(
     config: Config,
     db: PgPool,
     queue: RedisQueue,
+    metrics: WorkerMetrics,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let box_pool = BoxIdPool::new(
+        config.worker_box_id,
+        config.worker_max_count,
+        metrics.clone(),
+    );
+    let notifier = queue.work_notifier();
+    let mut workers: JoinSet<()> = JoinSet::new();
+
     info!(
-        box_id = config.worker_box_id,
-        queue = queue.queue_key(),
-        "Worker uruchomiony i nasłuchuje kolejki"
+        min_workers = config.worker_min_count,
+        max_workers = config.worker_max_count,
+        base_box_id = config.worker_box_id,
+        idle_timeout_secs = config.worker_idle_timeout_secs,
+        "Uruchamiam elastyczną pulę workerów pw-judge"
     );
 
-    let mut redis_conn = None;
+    // 1. Uruchomienie puli bazowej (`worker_min_count`)
+    for _ in 0..config.worker_min_count {
+        if let Some(lease) = box_pool.try_acquire() {
+            workers.spawn(run_single_worker(
+                config.clone(),
+                db.clone(),
+                queue.clone(),
+                metrics.clone(),
+                lease,
+                WorkerMode::Permanent,
+                shutdown_rx.clone(),
+            ));
+        }
+    }
 
-    drain_pending_from_db(&config, &db, &shutdown_rx).await;
+    // 2. Pętla autoskalera monitorująca obciążenie w czasie rzeczywistym
+    let mut ticker = tokio::time::interval(Duration::from_millis(1500));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
 
+        // Odbieramy zakończone workery dynamiczne
+        while let Some(joined) = workers.try_join_next() {
+            if let Err(err) = joined {
+                error!(error = %err, "Zadanie workera zakończyło się nieoczekiwanym błędem (panic/abort)");
+            }
+        }
+
+        // Odtwarzamy pulę bazową, gdyby którykolwiek stały worker niespodziewanie się zakończył
+        while metrics.active_workers() < config.worker_min_count && !*shutdown_rx.borrow() {
+            let Some(lease) = box_pool.try_acquire() else {
+                break;
+            };
+            workers.spawn(run_single_worker(
+                config.clone(),
+                db.clone(),
+                queue.clone(),
+                metrics.clone(),
+                lease,
+                WorkerMode::Permanent,
+                shutdown_rx.clone(),
+            ));
+        }
+
+        // Obliczamy zapotrzebowanie na dodatkowe workery
+        let active = metrics.active_workers();
+        if active < config.worker_max_count {
+            let pending = estimate_pending_backlog(&db, &queue).await;
+            let busy = metrics.busy_workers();
+            let idle = active.saturating_sub(busy);
+
+            if pending > idle {
+                let needed = (pending - idle).min(config.worker_max_count - active);
+                let mut spawned = 0usize;
+                for _ in 0..needed {
+                    let Some(lease) = box_pool.try_acquire() else {
+                        break;
+                    };
+                    workers.spawn(run_single_worker(
+                        config.clone(),
+                        db.clone(),
+                        queue.clone(),
+                        metrics.clone(),
+                        lease,
+                        WorkerMode::Dynamic {
+                            idle_timeout: Duration::from_secs(config.worker_idle_timeout_secs),
+                        },
+                        shutdown_rx.clone(),
+                    ));
+                    spawned += 1;
+                }
+                if spawned > 0 {
+                    info!(
+                        spawned,
+                        active_workers = metrics.active_workers(),
+                        busy_workers = busy,
+                        pending_backlog = pending,
+                        max_workers = config.worker_max_count,
+                        "Autoskaler uruchomił dodatkowe workery pod zwiększone obciążenie"
+                    );
+                }
+            }
+        }
+
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            Some(joined) = workers.join_next(), if !workers.is_empty() => {
+                if let Err(err) = joined {
+                    error!(error = %err, "Zadanie workera zakończyło się błędem");
+                }
+            }
+            _ = notifier.notified() => {}
+            _ = ticker.tick() => {}
+        }
+    }
+
+    info!(
+        active_workers = metrics.active_workers(),
+        "Zamykanie puli workerów — oczekiwanie na bezpieczne dokończenie zadań..."
+    );
+    while let Some(joined) = workers.join_next().await {
+        if let Err(err) = joined {
+            error!(error = %err, "Błąd podczas zamykania zadania workera");
+        }
+    }
+    info!("Elastyczna pula workerów zakończyła pracę czysto");
+}
+
+async fn estimate_pending_backlog(db: &PgPool, queue: &RedisQueue) -> usize {
+    let redis_len = queue.queue_len().await.unwrap_or(0);
+    let db_pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM submissions WHERE status = 'PENDING'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap_or(0);
+    redis_len.max(db_pending.max(0) as usize)
+}
+
+/// Pętla pojedynczego workera przypisanego do wyłącznego `box_lease.box_id`.
+async fn run_single_worker(
+    config: Config,
+    db: PgPool,
+    queue: RedisQueue,
+    metrics: WorkerMetrics,
+    box_lease: BoxLease,
+    mode: WorkerMode,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let box_id = box_lease.box_id;
+    let is_dynamic = matches!(mode, WorkerMode::Dynamic { .. });
+    let notifier = queue.work_notifier();
+
+    info!(
+        box_id,
+        dynamic = is_dynamic,
+        queue = queue.queue_key(),
+        "Worker uruchomiony i gotowy do pracy"
+    );
+
+    let mut redis_conn = None;
+    let mut last_active = Instant::now();
+
+    if drain_pending_from_db(&config, box_id, &db, &queue, &metrics, &shutdown_rx).await > 0 {
+        last_active = Instant::now();
+    }
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        if let WorkerMode::Dynamic { idle_timeout } = mode {
+            if last_active.elapsed() >= idle_timeout {
+                info!(
+                    box_id,
+                    idle_secs = idle_timeout.as_secs(),
+                    "Dynamiczny worker wygaszony po okresie bezczynności"
+                );
+                break;
+            }
+        }
+
         if redis_conn.is_none() {
             match queue.connect_worker().await {
                 Ok(conn) => {
-                    info!("Worker połączył się z kolejką Redis");
+                    debug!(box_id, "Worker połączył się z kolejką Redis");
                     redis_conn = Some(conn);
                 }
                 Err(err) => {
                     warn!(
+                        box_id,
                         error = %err,
-                        "Redis niedostępny — przechodzę w tryb awaryjnego odpytywania PostgreSQL co 2 s"
+                        "Redis niedostępny — worker przechodzi w tryb odpytywania PostgreSQL"
                     );
-                    drain_pending_from_db(&config, &db, &shutdown_rx).await;
+                    if drain_pending_from_db(&config, box_id, &db, &queue, &metrics, &shutdown_rx)
+                        .await
+                        > 0
+                    {
+                        last_active = Instant::now();
+                        continue;
+                    }
                     tokio::select! {
+                        _ = notifier.notified() => continue,
                         _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
                         _ = shutdown_rx.changed() => break,
                     }
@@ -103,6 +418,14 @@ pub async fn run_worker(
             continue;
         };
 
+        let brpop_wait_secs = match mode {
+            WorkerMode::Permanent => 4,
+            WorkerMode::Dynamic { idle_timeout } => {
+                let remaining = idle_timeout.saturating_sub(last_active.elapsed());
+                remaining.as_secs().clamp(1, 3)
+            }
+        };
+
         let next_id = tokio::select! {
             biased;
             _ = shutdown_rx.changed() => {
@@ -111,11 +434,11 @@ pub async fn run_worker(
                 }
                 continue;
             }
-            res = queue.dequeue_blocking(conn, 5) => {
+            res = queue.dequeue_blocking(conn, brpop_wait_secs) => {
                 match res {
                     Ok(maybe_id) => maybe_id,
                     Err(err) => {
-                        warn!(error = %err, "Zerwano połączenie `BRPOP` z Redisem — odnawiam połączenie");
+                        warn!(box_id, error = %err, "Zerwano połączenie `BRPOP` z Redisem — odnawiam połączenie");
                         redis_conn = None;
                         continue;
                     }
@@ -124,38 +447,62 @@ pub async fn run_worker(
         };
 
         if let Some(submission_id) = next_id {
-            if let Err(err) = claim_and_judge_by_id(&config, &db, submission_id).await {
-                error!(
-                    submission_id,
-                    error = ?err,
-                    "Krytyczny błąd przetwarzania zgłoszenia pobranego z Redisa"
-                );
+            match claim_and_judge_by_id(&config, box_id, &db, &queue, &metrics, submission_id).await
+            {
+                Ok(true) => {
+                    last_active = Instant::now();
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    last_active = Instant::now();
+                    error!(
+                        box_id,
+                        submission_id,
+                        error = ?err,
+                        "Krytyczny błąd przetwarzania zgłoszenia pobranego z Redisa"
+                    );
+                }
             }
         }
 
-        drain_pending_from_db(&config, &db, &shutdown_rx).await;
+        if drain_pending_from_db(&config, box_id, &db, &queue, &metrics, &shutdown_rx).await > 0 {
+            last_active = Instant::now();
+        }
     }
 
-    info!(box_id = config.worker_box_id, "Worker zakończył pracę czysto");
+    debug!(box_id, dynamic = is_dynamic, "Worker zakończył pracę czysto");
 }
 
 async fn drain_pending_from_db(
     config: &Config,
+    box_id: u32,
     db: &PgPool,
+    queue: &RedisQueue,
+    metrics: &WorkerMetrics,
     shutdown_rx: &watch::Receiver<bool>,
-) {
+) -> usize {
+    let mut processed = 0usize;
     while !*shutdown_rx.borrow() {
         match claim_next_pending_from_db(db).await {
             Ok(Some(sub)) => {
+                processed += 1;
+                let _busy = BusyWorkerGuard::enter(metrics);
                 let submission_id = sub.id;
                 info!(
+                    box_id,
                     submission_id,
-                    "Podjęto oczekujące zgłoszenie bezpośrednio z PostgreSQL (fallback)"
+                    "Podjęto oczekujące zgłoszenie bezpośrednio z PostgreSQL"
                 );
-                if let Err(err) = judge_claimed_submission(config, db, sub).await {
-                    error!(submission_id, error = ?err, "Błąd przetwarzania zgłoszenia z fallbacku DB");
+                if let Err(err) = judge_claimed_submission(config, box_id, db, queue, sub).await {
+                    error!(
+                        box_id,
+                        submission_id,
+                        error = ?err,
+                        "Błąd przetwarzania zgłoszenia z PostgreSQL"
+                    );
                     let _ = mark_system_error(
                         db,
+                        queue,
                         submission_id,
                         &format!("Krytyczny błąd oceny zgłoszenia: {err}"),
                     )
@@ -164,14 +511,22 @@ async fn drain_pending_from_db(
             }
             Ok(None) => break,
             Err(err) => {
-                error!(error = %err, "Błąd odpytywania zaległych zgłoszeń PENDING w PostgreSQL");
+                error!(box_id, error = %err, "Błąd odpytywania zaległych zgłoszeń PENDING w PostgreSQL");
                 break;
             }
         }
     }
+    processed
 }
 
-async fn claim_and_judge_by_id(config: &Config, db: &PgPool, submission_id: i64) -> Result<()> {
+async fn claim_and_judge_by_id(
+    config: &Config,
+    box_id: u32,
+    db: &PgPool,
+    queue: &RedisQueue,
+    metrics: &WorkerMetrics,
+    submission_id: i64,
+) -> Result<bool> {
     let claimed = sqlx::query_as::<_, ClaimedSubmission>(
         r#"
         UPDATE submissions
@@ -187,12 +542,14 @@ async fn claim_and_judge_by_id(config: &Config, db: &PgPool, submission_id: i64)
     .await?;
 
     let Some(sub) = claimed else {
-        return Ok(());
+        return Ok(false);
     };
 
-    if let Err(err) = judge_claimed_submission(config, db, sub).await {
+    let _busy = BusyWorkerGuard::enter(metrics);
+    if let Err(err) = judge_claimed_submission(config, box_id, db, queue, sub).await {
         let _ = mark_system_error(
             db,
+            queue,
             submission_id,
             &format!("Krytyczny błąd oceny zgłoszenia: {err}"),
         )
@@ -200,20 +557,29 @@ async fn claim_and_judge_by_id(config: &Config, db: &PgPool, submission_id: i64)
         return Err(err);
     }
 
-    Ok(())
+    Ok(true)
 }
 
+/// Pobiera następne oczekujące zgłoszenie z uwzględnieniem sprawiedliwego szeregowania (Fair Scheduling):
+/// pierwszeństwo mają użytkownicy z mniejszą liczbą aktualnie uruchomionych (`RUNNING`) zgłoszeń,
+/// a w ramach remisu obowiązuje kolejność FIFO (`id ASC`).
 async fn claim_next_pending_from_db(db: &PgPool) -> Result<Option<ClaimedSubmission>> {
     let claimed = sqlx::query_as::<_, ClaimedSubmission>(
         r#"
         UPDATE submissions
         SET status = $1
         WHERE id = (
-            SELECT id
-            FROM submissions
-            WHERE status = $2
-            ORDER BY id ASC
-            FOR UPDATE SKIP LOCKED
+            SELECT s.id
+            FROM submissions s
+            WHERE s.status = $2
+            ORDER BY (
+                SELECT COUNT(*)
+                FROM submissions r
+                WHERE r.user_id IS NOT DISTINCT FROM s.user_id
+                  AND r.status = $1
+            ) ASC,
+            s.id ASC
+            FOR UPDATE OF s SKIP LOCKED
             LIMIT 1
         )
         RETURNING id, problem_id, source_code, language
@@ -229,7 +595,9 @@ async fn claim_next_pending_from_db(db: &PgPool) -> Result<Option<ClaimedSubmiss
 
 async fn judge_claimed_submission(
     config: &Config,
+    box_id: u32,
     db: &PgPool,
+    queue: &RedisQueue,
     sub: ClaimedSubmission,
 ) -> Result<()> {
     let Some(problem_row) = sqlx::query!(
@@ -243,14 +611,15 @@ async fn judge_claimed_submission(
     .fetch_optional(db)
     .await?
     else {
-        mark_system_error(db, sub.id, "Zadanie przypisane do zgłoszenia nie istnieje").await?;
+        mark_system_error(db, queue, sub.id, "Zadanie przypisane do zgłoszenia nie istnieje")
+            .await?;
         return Ok(());
     };
 
     let eval_mode = match EvalMode::from_db_str(&problem_row.eval_mode) {
         Ok(m) => m,
         Err(err) => {
-            mark_system_error(db, sub.id, &err.to_string()).await?;
+            mark_system_error(db, queue, sub.id, &err.to_string()).await?;
             return Ok(());
         }
     };
@@ -260,7 +629,7 @@ async fn judge_claimed_submission(
         EvalMode::CppIo => match Language::from_db_str(&sub.language) {
             Ok(l) => l,
             Err(err) => {
-                mark_system_error(db, sub.id, &err.to_string()).await?;
+                mark_system_error(db, queue, sub.id, &err.to_string()).await?;
                 return Ok(());
             }
         },
@@ -269,7 +638,7 @@ async fn judge_claimed_submission(
     let test_cases = sqlx::query_as!(
         TestCaseSpec,
         r#"
-        SELECT tc.id, tc.ordinal, tc.name, tc.input_path, tc.expected_output_path,
+        SELECT tc.id, tc.is_sample, tc.ordinal, tc.name, tc.input_path, tc.expected_output_path,
                tg.points, tg.number AS group_number
         FROM test_cases tc
         JOIN test_groups tg ON tg.id = tc.group_id
@@ -284,6 +653,7 @@ async fn judge_claimed_submission(
     if test_cases.is_empty() {
         mark_system_error(
             db,
+            queue,
             sub.id,
             "Zadanie nie posiada skonfigurowanych przypadków testowych w tabeli `test_cases`",
         )
@@ -301,12 +671,14 @@ async fn judge_claimed_submission(
 
     // Jeśli zadanie korzysta z własnej sprawdzaczki `testlib.h`, przygotowujemy ją wewnątrz isolate (z cachem)
     let compiled_checker = match problem_row.checker_path.as_deref() {
-        Some(chk_rel) => match sandbox::get_or_compile_checker(config, sub.id, chk_rel).await {
-            Ok(bin) => Some(bin),
+        Some(chk_rel) => match sandbox::get_or_compile_checker(config, box_id, sub.id, chk_rel).await
+        {
+            Ok(path) => Some(path),
             Err(err) => {
-                error!(submission_id = sub.id, error = ?err, "Błąd kompilacji sprawdzaczki testlib.h");
+                error!(box_id, submission_id = sub.id, error = ?err, "Błąd kompilacji sprawdzaczki testlib.h");
                 mark_system_error(
                     db,
+                    queue,
                     sub.id,
                     &format!("Błąd przygotowania sprawdzaczki zadania: {err}"),
                 )
@@ -324,12 +696,13 @@ async fn judge_claimed_submission(
         custom_checker = compiled_checker.is_some(),
         tests = test_cases.len(),
         max_score = max_problem_score,
-        box_id = config.worker_box_id,
+        box_id,
         "Rozpoczynam sprawdzanie zgłoszenia"
     );
 
     let (compiled_binary, compiler_output) = match sandbox::compile_submission(
         config,
+        box_id,
         sub.id,
         eval_mode,
         language,
@@ -343,7 +716,7 @@ async fn judge_claimed_submission(
             compiler_output,
         }) => (binary, compiler_output),
         Ok(CompilationOutcome::CompilationError { compiler_output }) => {
-            sqlx::query!(
+            let final_status: Option<String> = sqlx::query_scalar(
                 r#"
                 UPDATE submissions
                 SET status = $2,
@@ -353,22 +726,26 @@ async fn judge_claimed_submission(
                     max_score = $4,
                     compiler_output = $3
                 WHERE id = $1
+                RETURNING status
                 "#,
-                sub.id,
-                SubmissionStatus::CompilationError.as_str(),
-                compiler_output,
-                max_problem_score,
             )
-            .execute(db)
+            .bind(sub.id)
+            .bind(SubmissionStatus::CompilationError.as_str())
+            .bind(compiler_output)
+            .bind(max_problem_score)
+            .fetch_optional(db)
             .await?;
 
-            info!(submission_id = sub.id, verdict = "CE", "Błąd kompilacji zgłoszenia");
+            reenqueue_if_rejudge_triggered(queue, sub.id, final_status.as_deref()).await;
+
+            info!(box_id, submission_id = sub.id, verdict = "CE", "Błąd kompilacji zgłoszenia");
             return Ok(());
         }
         Err(err) => {
-            error!(submission_id = sub.id, error = ?err, "Błąd wewnętrzny podczas kompilacji");
+            error!(box_id, submission_id = sub.id, error = ?err, "Błąd wewnętrzny podczas kompilacji");
             mark_system_error(
                 db,
+                queue,
                 sub.id,
                 &format!("Błąd wewnętrzny podczas kompilacji: {err}"),
             )
@@ -376,6 +753,9 @@ async fn judge_claimed_submission(
             return Ok(());
         }
     };
+
+    // Jednokrotne przygotowanie katalogu uruchomieniowego montowanego read-only we wszystkich testach
+    let prepared = PreparedSubmission::create(sub.id, eval_mode, language, &compiled_binary).await?;
 
     let limits = ProblemLimits {
         time_limit_ms: problem_row.time_limit_ms,
@@ -393,11 +773,11 @@ async fn judge_claimed_submission(
         }
         match sandbox::run_single_test(
             config,
+            box_id,
             sub.id,
             eval_mode,
-            language,
-            &compiled_binary,
-            compiled_checker.as_deref(),
+            &prepared,
+            compiled_checker.as_deref().map(|p| p.as_path()),
             limits,
             tc,
         )
@@ -451,6 +831,7 @@ async fn judge_claimed_submission(
                 .await?;
 
                 info!(
+                    box_id,
                     submission_id = sub.id,
                     test_ordinal = tc.ordinal,
                     test_name = %tc.name,
@@ -467,6 +848,7 @@ async fn judge_claimed_submission(
             }
             Err(err) => {
                 error!(
+                    box_id,
                     submission_id = sub.id,
                     test_ordinal = tc.ordinal,
                     error = ?err,
@@ -508,6 +890,7 @@ async fn judge_claimed_submission(
 
                 mark_system_error(
                     db,
+                    queue,
                     sub.id,
                     &format!("Błąd wewnętrzny na teście '{}': {err}", tc.name),
                 )
@@ -520,7 +903,7 @@ async fn judge_claimed_submission(
     let summary = aggregate_test_outcomes(&outcomes);
     let earned_score = scoring::total_score(scored);
 
-    sqlx::query!(
+    let final_status: Option<String> = sqlx::query_scalar(
         r#"
         UPDATE submissions
         SET status = $2,
@@ -530,19 +913,23 @@ async fn judge_claimed_submission(
             max_score = $6,
             compiler_output = $7
         WHERE id = $1
+        RETURNING status
         "#,
-        sub.id,
-        summary.status.as_str(),
-        summary.execution_time_ms,
-        summary.memory_kb,
-        earned_score,
-        max_problem_score,
-        compiler_output,
     )
-    .execute(db)
+    .bind(sub.id)
+    .bind(summary.status.as_str())
+    .bind(summary.execution_time_ms)
+    .bind(summary.memory_kb)
+    .bind(earned_score)
+    .bind(max_problem_score)
+    .bind(compiler_output)
+    .fetch_optional(db)
     .await?;
 
+    reenqueue_if_rejudge_triggered(queue, sub.id, final_status.as_deref()).await;
+
     info!(
+        box_id,
         submission_id = sub.id,
         verdict = summary.status.as_str(),
         score = earned_score,
@@ -555,20 +942,276 @@ async fn judge_claimed_submission(
     Ok(())
 }
 
-async fn mark_system_error(db: &PgPool, submission_id: i64, note: &str) -> Result<()> {
+/// Jeśli podczas oceny zgłoszenia administrator wywołał `Rejudge`, wyzwalacz SQL `finish_before_rejudge`
+/// automatycznie przywrócił wiersz do stanu `PENDING` — dorzucamy go z powrotem na kolejkę Redis.
+async fn reenqueue_if_rejudge_triggered(
+    queue: &RedisQueue,
+    submission_id: i64,
+    returned_status: Option<&str>,
+) {
+    if returned_status == Some(SubmissionStatus::Pending.as_str()) {
+        if let Err(err) = queue.enqueue(submission_id).await {
+            warn!(
+                submission_id,
+                error = %err,
+                "Nie udało się ponownie zakolejkować zgłoszenia po rejudge w Redisie — podejmie je fallback PostgreSQL"
+            );
+        }
+    }
+}
+
+async fn mark_system_error(
+    db: &PgPool,
+    queue: &RedisQueue,
+    submission_id: i64,
+    note: &str,
+) -> Result<()> {
     let safe_note = sandbox::sanitize_for_pg_text(note);
-    sqlx::query!(
+    let final_status: Option<String> = sqlx::query_scalar(
         r#"
         UPDATE submissions
         SET status = $2,
             compiler_output = $3
         WHERE id = $1
+        RETURNING status
         "#,
-        submission_id,
-        SubmissionStatus::SystemError.as_str(),
-        safe_note,
     )
-    .execute(db)
+    .bind(submission_id)
+    .bind(SubmissionStatus::SystemError.as_str())
+    .bind(safe_note)
+    .fetch_optional(db)
     .await?;
+    reenqueue_if_rejudge_triggered(queue, submission_id, final_status.as_deref()).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_id_pool_assigns_unique_ids_and_recovers_on_drop() {
+        let metrics = WorkerMetrics::new(1, 3);
+        let pool = BoxIdPool::new(10, 3, metrics.clone());
+
+        let l1 = pool.try_acquire().unwrap();
+        let l2 = pool.try_acquire().unwrap();
+        let l3 = pool.try_acquire().unwrap();
+        assert!(pool.try_acquire().is_none());
+
+        assert_eq!((l1.box_id, l2.box_id, l3.box_id), (10, 11, 12));
+        assert_eq!(metrics.active_workers(), 3);
+
+        drop(l2);
+        assert_eq!(metrics.active_workers(), 2);
+
+        let l4 = pool.try_acquire().unwrap();
+        assert_eq!(l4.box_id, 11);
+        assert_eq!(metrics.active_workers(), 3);
+    }
+
+    #[tokio::test]
+    async fn elastic_worker_pool_scales_up_evaluates_all_modes_and_scales_down() {
+        use sqlx::postgres::PgPoolOptions;
+        use sqlx::Connection;
+        use std::path::PathBuf;
+
+        dotenvy::dotenv().ok();
+        let isolate_bin = PathBuf::from(
+            std::env::var("ISOLATE_BIN").unwrap_or_else(|_| "/usr/local/bin/isolate".into()),
+        );
+        if !isolate_bin.exists() {
+            return;
+        }
+        let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL wymagane do testu puli");
+        let redis_url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/".into());
+        let schema_name = format!("pw_judge_test_pool_{}", std::process::id());
+        let queue_key = format!("pw_judge:test_pool_queue_{}", std::process::id());
+
+        {
+            let mut setup = sqlx::PgConnection::connect(&db_url).await.unwrap();
+            sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
+                .execute(&mut setup)
+                .await
+                .unwrap();
+            sqlx::query(&format!("CREATE SCHEMA {schema_name}"))
+                .execute(&mut setup)
+                .await
+                .unwrap();
+        }
+
+        let sc = schema_name.clone();
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .after_connect(move |conn, _| {
+                let s = sc.clone();
+                Box::pin(async move {
+                    sqlx::query(&format!("SET search_path TO {s}"))
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&db_url)
+            .await
+            .unwrap();
+
+        crate::db::init_and_migrate(&pool).await.unwrap();
+
+        let cfg = Config {
+            database_url: db_url.clone(),
+            redis_url: redis_url.clone(),
+            redis_queue_key: queue_key.clone(),
+            listen_addr: "127.0.0.1:0".into(),
+            isolate_bin,
+            problems_dir: PathBuf::from("./problems"),
+            include_dir: PathBuf::from("./include"),
+            frontend_dist_dir: PathBuf::from("./frontend/dist"),
+            worker_box_id: 610,
+            worker_min_count: 1,
+            worker_max_count: 3,
+            worker_idle_timeout_secs: 2,
+            db_max_connections: 8,
+            max_active_submissions_per_user: 4,
+            cookie_secure: false,
+            compile_time_limit_sec: 10.0,
+            compile_wall_time_limit_sec: 15.0,
+            compile_cg_mem_kb: 524_288,
+            compile_max_processes: 16,
+            compile_fsize_kb: 65_536,
+            run_max_processes: 1,
+            run_open_files: 64,
+            run_extra_time_sec: 0.2,
+            run_fsize_kb: 65_536,
+        };
+
+        let queue = RedisQueue::new(&redis_url, queue_key).unwrap();
+        let metrics = WorkerMetrics::new(1, 3);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let handle = tokio::spawn(run_worker_pool(
+            cfg,
+            pool.clone(),
+            queue.clone(),
+            metrics.clone(),
+            shutdown_rx,
+        ));
+
+        // Wrzucamy 5 różnorodnych zgłoszeń naraz (C++20, Python3, testlib.h OK/WA, CUnit ASan OK/RE)
+        let payloads: Vec<(i32, &str, &str)> = vec![
+            (
+                1,
+                "cpp20",
+                "#include <iostream>\nint main(){ long long a,b; std::cin>>a>>b; std::cout<<a+b<<'\\n'; }",
+            ),
+            (
+                1,
+                "python3",
+                "import sys\na, b = map(int, sys.stdin.read().split())\nprint(a + b)\n",
+            ),
+            (
+                3,
+                "cpp20",
+                "#include <iostream>\nint main(){ long long n; std::cin>>n; std::cout<<1<<' '<<(n-1)<<'\\n'; }",
+            ),
+            (
+                4,
+                "c17",
+                r#"#include <stddef.h>
+#include <stdlib.h>
+int *copy_positive(const int *src, size_t n, size_t *out_len) {
+    size_t c = 0;
+    for (size_t i = 0; i < n; ++i) if (src[i] > 0) ++c;
+    *out_len = c;
+    if (!c) return NULL;
+    int *r = malloc(c * sizeof(int));
+    size_t p = 0;
+    for (size_t i = 0; i < n; ++i) if (src[i] > 0) r[p++] = src[i];
+    return r;
+}"#,
+            ),
+            (
+                4,
+                "c17",
+                r#"#include <stddef.h>
+#include <stdlib.h>
+int *copy_positive(const int *src, size_t n, size_t *out_len) {
+    *out_len = 1;
+    int *r = malloc(sizeof(int));
+    r[1] = src ? src[0] : 0; /* celowy heap-buffer-overflow wykrywany przez ASan */
+    return r;
+}"#,
+            ),
+        ];
+
+        let mut ids = Vec::new();
+        for (pid, lang, code) in payloads {
+            let sid: i64 = sqlx::query_scalar(
+                "INSERT INTO submissions (problem_id, source_code, status, language) VALUES ($1, $2, 'PENDING', $3) RETURNING id",
+            )
+            .bind(pid)
+            .bind(code)
+            .bind(lang)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            ids.push(sid);
+        }
+        let _ = queue.enqueue_many(&ids).await;
+
+        let mut peak_workers = 1usize;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            peak_workers = peak_workers.max(metrics.active_workers());
+            let remaining: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM submissions WHERE id = ANY($1) AND status IN ('PENDING', 'RUNNING')",
+            )
+            .bind(&ids)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if remaining == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Timeout oczekiwania na ocenę zgłoszeń przez pulę");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+
+        // Autoskaler musiał powołać dodatkowe workery (powyżej `min_workers = 1`)
+        assert!(
+            peak_workers >= 2,
+            "Oczekiwano skalowania w górę powyżej 1 workera, zaobserwowano max {peak_workers}"
+        );
+
+        let statuses: Vec<String> = sqlx::query_scalar(
+            "SELECT status FROM submissions WHERE id = ANY($1) ORDER BY id ASC",
+        )
+        .bind(&ids)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(statuses, vec!["OK", "OK", "OK", "OK", "RE"]);
+
+        // Czekamy na automatyczne wygaszenie dynamicznych workerów z powrotem do `min_workers = 1`
+        let scale_down_deadline = Instant::now() + Duration::from_secs(8);
+        while metrics.active_workers() > 1 && Instant::now() < scale_down_deadline {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        assert_eq!(
+            metrics.active_workers(),
+            1,
+            "Nadmiarowe workery powinny wygasić się do min_workers=1 po okresie bezczynności"
+        );
+
+        let _ = shutdown_tx.send(true);
+        handle.await.unwrap();
+
+        pool.close().await;
+        let mut cleanup = sqlx::PgConnection::connect(&db_url).await.unwrap();
+        sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
+            .execute(&mut cleanup)
+            .await
+            .unwrap();
+    }
 }

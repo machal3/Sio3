@@ -7,9 +7,11 @@ mod group_members;
 mod models;
 mod queue;
 mod sandbox;
-mod test_admin;
 mod scoring;
+mod test_admin;
 mod worker;
+
+use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use sqlx::postgres::PgPoolOptions;
@@ -21,6 +23,7 @@ use tracing_subscriber::EnvFilter;
 use crate::api::{build_router, AppState};
 use crate::config::Config;
 use crate::queue::RedisQueue;
+use crate::worker::WorkerMetrics;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -47,7 +50,7 @@ async fn main() -> Result<()> {
     }
 
     let pool = PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(config.db_max_connections)
         .connect(&config.database_url)
         .await
         .context("Nie udało się połączyć z bazą PostgreSQL")?;
@@ -64,13 +67,15 @@ async fn main() -> Result<()> {
     worker::recover_interrupted_submissions(&pool).await?;
 
     let queue = RedisQueue::new(&config.redis_url, config.redis_queue_key.clone())?;
+    let worker_metrics = WorkerMetrics::new(config.worker_min_count, config.worker_max_count);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let worker_handle = tokio::spawn(worker::run_worker(
+    let worker_pool_handle = tokio::spawn(worker::run_worker_pool(
         config.clone(),
         pool.clone(),
         queue.clone(),
+        worker_metrics.clone(),
         shutdown_rx,
     ));
 
@@ -80,6 +85,8 @@ async fn main() -> Result<()> {
         problems_dir: config.problems_dir.clone(),
         frontend_dist_dir: config.frontend_dist_dir.clone(),
         cookie_secure: config.cookie_secure,
+        worker_metrics,
+        max_active_submissions_per_user: config.max_active_submissions_per_user,
     });
 
     let listener = TcpListener::bind(&config.listen_addr)
@@ -89,15 +96,20 @@ async fn main() -> Result<()> {
     info!(
         addr = %config.listen_addr,
         static_dir = %config.frontend_dist_dir.display(),
+        min_workers = config.worker_min_count,
+        max_workers = config.worker_max_count,
         "Serwer HTTP pw-judge wystartował"
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(shutdown_tx))
-        .await
-        .context("Błąd działania serwera HTTP axum")?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(shutdown_tx))
+    .await
+    .context("Błąd działania serwera HTTP axum")?;
 
-    let _ = worker_handle.await;
+    let _ = worker_pool_handle.await;
 
     info!("System pw-judge zakończył działanie");
     Ok(())

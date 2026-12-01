@@ -1606,6 +1606,8 @@ function GroupTasks({
                         problem.max_points,
                         { titlePrefix: "Najlepszy wynik" }
                       );
+                      const bestSubmissionId = problem.user_best_submission_id;
+                      const scoreClassName = `inline-flex h-7 w-11 shrink-0 items-center justify-center rounded-md border font-mono text-xs font-semibold tabular-nums leading-none ${scoreMeta.classes}`;
                       const isOverdue =
                         Boolean(problem.due_date) && problem.due_date! < today;
                       const isChecked = selectedIds.has(problem.id);
@@ -1617,7 +1619,7 @@ function GroupTasks({
                       return (
                         <li
                           key={problem.id}
-                          className={`first:rounded-t-[7px] last:rounded-b-[7px] transition-colors ${
+                          className={`relative first:rounded-t-[7px] last:rounded-b-[7px] transition-colors ${
                             isChecked
                               ? "bg-accent-soft/50"
                               : "hover:bg-subtle/40"
@@ -1630,12 +1632,21 @@ function GroupTasks({
                                 checked={isChecked}
                                 onChange={() => toggleSelectOne(problem.id)}
                                 aria-label={`Zaznacz zadanie ${problem.title}`}
-                                className="size-3.5 shrink-0 cursor-pointer accent-ink"
+                                className="relative z-10 size-3.5 shrink-0 cursor-pointer accent-ink"
                               />
+                            ) : bestSubmissionId != null ? (
+                              <Link
+                                to={`/submissions/${bestSubmissionId}`}
+                                title={`${scoreMeta.title} · Otwórz zgłoszenie`}
+                                aria-label={`Otwórz zgłoszenie do zadania ${problem.title}. ${scoreMeta.title}`}
+                                className={`relative z-10 hover:underline ${scoreClassName}`}
+                              >
+                                {scoreMeta.label}
+                              </Link>
                             ) : (
                               <span
                                 title={scoreMeta.title}
-                                className={`inline-flex h-7 w-11 shrink-0 items-center justify-center rounded-md border font-mono text-xs font-semibold tabular-nums leading-none ${scoreMeta.classes}`}
+                                className={scoreClassName}
                               >
                                 {scoreMeta.label}
                               </span>
@@ -1643,7 +1654,7 @@ function GroupTasks({
 
                             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                               <Link
-                                className="font-medium text-ink transition-colors hover:text-accent"
+                                className="font-medium text-ink transition-colors after:absolute after:inset-0 hover:text-accent"
                                 to={`${groupPath}/problems/${problem.id}`}
                                 onClick={() =>
                                   setLastProblemId(problem.id, group.slug)
@@ -1677,7 +1688,7 @@ function GroupTasks({
                                       e.target.value
                                     )
                                   }
-                                  className="h-7 max-w-36 cursor-pointer truncate rounded-md border border-line bg-code-bg px-2 text-xs font-medium text-ink-soft transition-colors hover:border-line-strong hover:text-ink focus-visible:border-accent focus-visible:outline-none"
+                                  className="relative z-10 h-7 max-w-36 cursor-pointer truncate rounded-md border border-line bg-code-bg px-2 text-xs font-medium text-ink-soft transition-colors hover:border-line-strong hover:text-ink focus-visible:border-accent focus-visible:outline-none"
                                 >
                                   {group.categories.map((cat) => (
                                     <option key={cat.id} value={cat.id}>
@@ -1708,7 +1719,7 @@ function GroupTasks({
                                         prev === rowDateKey ? null : rowDateKey
                                       )
                                     }
-                                    className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2 font-mono text-xs transition-colors ${
+                                    className={`relative z-10 inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2 font-mono text-xs transition-colors ${
                                       problem.due_date
                                         ? isOverdue
                                           ? "border-amber-700/30 bg-amber-500/10 text-amber-900 dark:border-amber-400/30 dark:text-amber-300"
@@ -1793,7 +1804,7 @@ function GroupTasks({
                                       setLastProblemId(problem.id, group.slug)
                                     }
                                     title="Otwórz edytor rozwiązania"
-                                    className="inline-flex h-7 items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 text-xs font-medium text-ink transition-colors hover:border-line-strong hover:bg-subtle"
+                                    className="relative z-10 inline-flex h-7 items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 text-xs font-medium text-ink transition-colors hover:border-line-strong hover:bg-subtle"
                                   >
                                     <Code2 className="size-3.5 text-ink-muted" />
                                     <span className="hidden sm:inline">Wyślij</span>
@@ -1817,7 +1828,7 @@ function GroupTasks({
                                         }
                                         title="Przesuń wyżej"
                                         aria-label="Przesuń wyżej"
-                                        className="inline-flex size-7 cursor-pointer items-center justify-center rounded text-ink-muted transition-colors hover:bg-subtle hover:text-ink disabled:opacity-25 disabled:cursor-default"
+                                        className="relative z-10 inline-flex size-7 cursor-pointer items-center justify-center rounded text-ink-muted transition-colors hover:bg-subtle hover:text-ink disabled:opacity-25 disabled:cursor-default"
                                       >
                                         <ArrowUp className="size-3.5" />
                                       </button>
@@ -1836,7 +1847,7 @@ function GroupTasks({
                                         }
                                         title="Przesuń niżej"
                                         aria-label="Przesuń niżej"
-                                        className="inline-flex size-7 cursor-pointer items-center justify-center rounded text-ink-muted transition-colors hover:bg-subtle hover:text-ink disabled:opacity-25 disabled:cursor-default"
+                                        className="relative z-10 inline-flex size-7 cursor-pointer items-center justify-center rounded text-ink-muted transition-colors hover:bg-subtle hover:text-ink disabled:opacity-25 disabled:cursor-default"
                                       >
                                         <ArrowDown className="size-3.5" />
                                       </button>
@@ -1855,7 +1866,7 @@ function GroupTasks({
                                             : problem.id
                                         )
                                       }
-                                      className="inline-flex size-7 cursor-pointer items-center justify-center rounded text-ink-muted transition-colors hover:bg-subtle hover:text-ink"
+                                      className="relative z-10 inline-flex size-7 cursor-pointer items-center justify-center rounded text-ink-muted transition-colors hover:bg-subtle hover:text-ink"
                                     >
                                       <MoreHorizontal className="size-4" />
                                     </button>

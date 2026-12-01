@@ -54,7 +54,7 @@ cp .env.example .env
 nano .env
 ```
 
-Ustaw `DATABASE_URL="postgres://judge_user:TwojeHaslo@localhost/judge_db"`, wpisując to samo hasło. Ustaw `LISTEN_ADDR="127.0.0.1:3000"`, żeby aplikacja była dostępna tylko na tym komputerze. Ustaw `ISOLATE_BIN` na wynik `command -v isolate`. `COOKIE_SECURE` zmień na `"true"` dopiero wtedy, gdy aplikacja będzie dostępna przez HTTPS. Pozostałe wartości można zostawić bez zmian. Nie udostępniaj pliku `.env`.
+Ustaw `DATABASE_URL="postgres://judge_user:TwojeHaslo@localhost/judge_db"`, wpisując to samo hasło. Ustaw `LISTEN_ADDR="127.0.0.1:3000"`, żeby aplikacja była dostępna tylko na tym komputerze. Ustaw `ISOLATE_BIN` na wynik `command -v isolate`. `COOKIE_SECURE` zmień na `"true"` dopiero wtedy, gdy aplikacja będzie dostępna przez HTTPS. Pula sprawdzająca skaluje liczbę workerów automatycznie do liczby rdzeni CPU (`WORKER_MIN_COUNT` .. `WORKER_MAX_COUNT`, rezerwując piaskownice od `WORKER_BOX_ID`). Pozostałe wartości można zostawić bez zmian. Nie udostępniaj pliku `.env` (zalecane uprawnienia `chmod 600 .env`).
 
 ## 3. Zbuduj i uruchom
 

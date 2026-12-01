@@ -172,6 +172,7 @@ export interface GroupProblem extends ProblemSummary, GroupTaskOrganization {
   user_solved?: boolean;
   user_last_status?: VerdictStatus | null;
   user_best_score?: number | null;
+  user_best_submission_id?: number | null;
 }
 
 export interface GroupDetail extends Group {

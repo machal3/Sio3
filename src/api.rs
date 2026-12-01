@@ -1,19 +1,18 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use tokio::fs;
 use tokio::time::timeout;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::{error, info, warn};
 
 use crate::admin::admin_routes;
-use crate::auth::{auth_routes, is_admin, reject_cross_site, CurrentUser};
+use crate::auth::{auth_routes, is_admin, reject_cross_site, security_headers, CurrentUser};
 use crate::models::{
     resolve_effective_languages, CreateSubmissionRequest, CreateSubmissionResponse,
     GroupDetailDto, GroupProblemDto, GroupSummaryDto, GroupTaskCategoryDto, Language,
@@ -21,10 +20,15 @@ use crate::models::{
     SubmissionDto, SubmissionStatus, SubmissionSummaryDto, TestGroupDto, TestResultDto,
 };
 use crate::queue::RedisQueue;
-use crate::sandbox::resolve_safe_problem_path;
+use crate::sandbox::read_verified_problem_prefix;
+use crate::worker::WorkerMetrics;
 
 /// Maksymalny rozmiar przesłanego kodu źródłowego (256 KiB).
 const MAX_SOURCE_CODE_BYTES: usize = 256 * 1024;
+/// Limit ciała żądań JSON na publicznych endpointach (512 KiB — kod źródłowy + narzut JSON).
+const MAX_PUBLIC_JSON_BODY_BYTES: usize = 512 * 1024;
+/// Maksymalna liczba zgłoszeń nie-admina w ciągu 60 sekund (ochrona anty-floodowa).
+const MAX_SUBMISSIONS_PER_MINUTE: i64 = 20;
 /// Maksymalny rozmiar pojedynczego przykładu wyświetlanego w treści zadania (8 KiB).
 const MAX_SAMPLE_PREVIEW_BYTES: usize = 8 * 1024;
 
@@ -35,6 +39,8 @@ pub struct AppState {
     pub problems_dir: PathBuf,
     pub frontend_dist_dir: PathBuf,
     pub cookie_secure: bool,
+    pub worker_metrics: WorkerMetrics,
+    pub max_active_submissions_per_user: i64,
 }
 
 pub type ApiError = (StatusCode, Json<Value>);
@@ -47,9 +53,16 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .nest("/api", api_routes(state.clone()))
         .route("/health", get(health_check))
-        .route("/submit", post(create_submission))
+        .route(
+            "/submit",
+            post(create_submission).layer(DefaultBodyLimit::max(MAX_PUBLIC_JSON_BODY_BYTES)),
+        )
         .fallback_service(spa_service)
         .layer(axum::middleware::from_fn(reject_cross_site))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            security_headers,
+        ))
         .with_state(state)
 }
 
@@ -60,13 +73,21 @@ fn api_routes(state: AppState) -> Router<AppState> {
         .route("/groups/:slug", get(get_group_by_slug))
         .route("/problems", get(list_problems))
         .route("/problems/:id", get(get_problem))
-        .route("/submit", post(create_submission))
+        .route(
+            "/submit",
+            post(create_submission).layer(DefaultBodyLimit::max(MAX_PUBLIC_JSON_BODY_BYTES)),
+        )
         .route(
             "/submissions",
-            get(list_submissions).post(create_submission),
+            get(list_submissions)
+                .post(create_submission)
+                .layer(DefaultBodyLimit::max(MAX_PUBLIC_JSON_BODY_BYTES)),
         )
         .route("/submissions/:id", get(get_submission))
-        .nest("/auth", auth_routes())
+        .nest(
+            "/auth",
+            auth_routes().layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .nest("/admin", admin_routes(state))
         .fallback(|| async {
             (StatusCode::NOT_FOUND, Json(json!({"error": "Nieznana ścieżka API"})))
@@ -95,6 +116,12 @@ async fn health_check(State(state): State<AppState>) -> (StatusCode, Json<Value>
         "checks": {
             "postgres": if pg_ok { "ok" } else { "down" },
             "redis": if redis_ok { "ok" } else { "down" },
+        },
+        "workers": {
+            "active": state.worker_metrics.active_workers(),
+            "busy": state.worker_metrics.busy_workers(),
+            "min": state.worker_metrics.min_workers(),
+            "max": state.worker_metrics.max_workers(),
         }
     });
 
@@ -215,12 +242,20 @@ async fn get_group_by_slug(
                 FALSE
             ) AS user_solved,
             (SELECT s.status FROM submissions s WHERE s.problem_id = p.id AND $2::int4 IS NOT NULL AND s.user_id = $2 ORDER BY s.id DESC LIMIT 1) AS user_last_status,
-            (SELECT MAX(s.score) FROM submissions s WHERE s.problem_id = p.id AND $2::int4 IS NOT NULL AND s.user_id = $2 AND s.score IS NOT NULL) AS user_best_score
+            best.score AS user_best_score,
+            best.id AS user_best_submission_id
         FROM group_problems gp
         JOIN problems p ON p.id = gp.problem_id
         LEFT JOIN test_cases tc ON tc.problem_id = p.id
+        LEFT JOIN LATERAL (
+            SELECT s.id, s.score
+            FROM submissions s
+            WHERE s.problem_id = p.id AND s.user_id = $2 AND s.score IS NOT NULL
+            ORDER BY s.score DESC, s.id DESC
+            LIMIT 1
+        ) best ON TRUE
         WHERE gp.group_id = $1
-        GROUP BY p.id, gp.display_order, gp.category_id, gp.due_date
+        GROUP BY p.id, gp.display_order, gp.category_id, gp.due_date, best.id, best.score
         ORDER BY gp.display_order ASC, p.id ASC
         "#,
     )
@@ -463,14 +498,8 @@ async fn get_problem(
 }
 
 async fn read_sample_preview(problems_dir: &std::path::Path, rel_path: &str) -> Option<String> {
-    let full = resolve_safe_problem_path(problems_dir, rel_path).ok()?;
-    let bytes = fs::read(full).await.ok()?;
-    let slice = if bytes.len() > MAX_SAMPLE_PREVIEW_BYTES {
-        &bytes[..MAX_SAMPLE_PREVIEW_BYTES]
-    } else {
-        &bytes[..]
-    };
-    Some(String::from_utf8_lossy(slice).into_owned())
+    let bytes = read_verified_problem_prefix(problems_dir, rel_path, MAX_SAMPLE_PREVIEW_BYTES).await?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 async fn list_submissions(
@@ -572,11 +601,12 @@ async fn create_submission(
     struct ProblemLangRow {
         eval_mode: String,
         allowed_languages: Option<Vec<String>>,
+        owner_id: Option<i32>,
     }
 
     let problem_row = sqlx::query_as::<_, ProblemLangRow>(
         r#"
-        SELECT eval_mode, allowed_languages
+        SELECT eval_mode, allowed_languages, owner_id
         FROM problems
         WHERE id = $1 AND ($2 OR id IN (SELECT id FROM visible_problem_ids($3)))
         "#,
@@ -635,6 +665,42 @@ async fn create_submission(
             ));
         };
         group_languages = Some(langs);
+    } else if !author.is_admin && problem_row.owner_id != Some(author.id) {
+        // Ochrona przed ominięciem restrykcji języków grupy przez pominięcie `group_id` w JSON:
+        // jeśli zadanie jest podpięte do grup, zbieramy sumę języków wyłącznie z grup widocznych dla autora.
+        let visible_group_langs = sqlx::query_scalar::<_, Vec<String>>(
+            r#"
+            SELECT g.allowed_languages
+            FROM groups g
+            JOIN group_problems gp ON gp.group_id = g.id
+            WHERE gp.problem_id = $1
+              AND can_view_group(g.id, $2)
+            ORDER BY g.id ASC
+            "#,
+        )
+        .bind(payload.problem_id)
+        .bind(author.id)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|err| {
+            error!(error = %err, "Błąd odczytu dozwolonych języków grup zadania");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Błąd weryfikacji uprawnień językowych w bazie danych",
+            )
+        })?;
+
+        if !visible_group_langs.is_empty() {
+            let mut merged = Vec::new();
+            for list in visible_group_langs {
+                for lang in list {
+                    if !merged.contains(&lang) {
+                        merged.push(lang);
+                    }
+                }
+            }
+            group_languages = Some(merged);
+        }
     }
 
     let effective_languages = resolve_effective_languages(
@@ -675,9 +741,14 @@ async fn create_submission(
         )
     };
 
-    // Blokada doradcza (użytkownik, zadanie) do końca transakcji: równoległe kliknięcia
-    // nie przekroczą limitu, bo liczenie i zapis są wykonywane po kolei.
+    // Blokada doradcza na poziomie użytkownika oraz (użytkownik, zadanie) do końca transakcji:
+    // równoległe kliknięcia / skrypty nie ominą limitu aktywnych zgłoszeń ani limitu zadania.
     let mut tx = state.db.begin().await.map_err(save_error)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(1, $1)")
+        .bind(author.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(save_error)?;
     sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
         .bind(author.id)
         .bind(payload.problem_id)
@@ -686,6 +757,37 @@ async fn create_submission(
         .map_err(save_error)?;
 
     if !author.is_admin {
+        let active_in_queue: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM submissions WHERE user_id = $1 AND status IN ('PENDING', 'RUNNING')",
+        )
+        .bind(author.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(save_error)?;
+        if active_in_queue >= state.max_active_submissions_per_user {
+            return Err(api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!(
+                    "Masz już {} jednocześnie sprawdzane zgłoszenia w kolejce — poczekaj chwilę na zakończenie oceny",
+                    state.max_active_submissions_per_user
+                ),
+            ));
+        }
+
+        let recent_minute: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM submissions WHERE user_id = $1 AND created_at > NOW() - INTERVAL '60 seconds'",
+        )
+        .bind(author.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(save_error)?;
+        if recent_minute >= MAX_SUBMISSIONS_PER_MINUTE {
+            return Err(api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Przekroczono limit częstotliwości wysyłania zgłoszeń — odczekaj chwilę",
+            ));
+        }
+
         let limit: Option<i32> =
             sqlx::query_scalar("SELECT max_submissions_per_user FROM problems WHERE id = $1")
                 .bind(payload.problem_id)
@@ -861,7 +963,10 @@ async fn get_submission(
             memory_kb,
             points,
             max_points,
-            diagnostic,
+            CASE WHEN EXISTS (
+                SELECT 1 FROM test_cases tc
+                WHERE tc.id = submission_test_results.test_case_id AND tc.is_sample
+            ) THEN diagnostic END AS "diagnostic?",
             group_number
         FROM submission_test_results
         WHERE submission_id = $1

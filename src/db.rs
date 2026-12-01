@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{Migrate, Migrator};
 use sqlx::{Acquire, PgConnection, PgPool};
 use tracing::info;
 
-pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+static LEGACY_MIGRATOR: Migrator = sqlx::migrate!("./legacy_migrations");
+const BASELINE_VERSION: i64 = 18;
 
 /// Wykonuje bezpieczną aktualizację schematu bazy danych i uruchamia migracje `sqlx`.
 pub async fn init_and_migrate(pool: &PgPool) -> Result<()> {
@@ -11,14 +13,74 @@ pub async fn init_and_migrate(pool: &PgPool) -> Result<()> {
         .acquire()
         .await
         .context("Nie udało się pobrać połączenia z puli do wykonania migracji")?;
+    // Blokada SQLx jest sesyjna. Po przerwaniu migracji zamknięcie połączenia ją zwolni.
+    conn.close_on_drop();
     migrate_connection(&mut conn).await
 }
 
-/// Sprawdza, czy w bieżącym schemacie znajduje się tabela `submissions` ze starszej wersji `v0.1`
-/// (z kolumną `time_ms` oraz statusem `'QUEUED'` i inną sumą kontrolną migracji nr 1).
-/// Jeśli tak — w jednej transakcji ACID dostosowuje strukturę zachowując wszystkie dotychczasowe
-/// zgłoszenia, uzgadnia sumę SHA-384 migracji nr 1 i uruchamia pozostałe migracje (`002_...`).
-pub async fn migrate_connection(conn: &mut PgConnection) -> Result<()> {
+async fn migrate_connection(conn: &mut PgConnection) -> Result<()> {
+    // SQLx używa tej samej blokady i może ją ponownie uzyskać w tej samej sesji.
+    conn.lock()
+        .await
+        .context("Nie udało się zablokować migracji")?;
+    let result = migrate_locked(conn).await;
+    let unlock = conn.unlock().await;
+    result?;
+    unlock.context("Nie udało się zwolnić blokady migracji")?;
+    Ok(())
+}
+
+async fn migrate_locked(conn: &mut PgConnection) -> Result<()> {
+    conn.ensure_migrations_table().await?;
+    let has_legacy_history: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version < $1)")
+            .bind(BASELINE_VERSION)
+            .fetch_one(&mut *conn)
+            .await?;
+
+    if has_legacy_history {
+        upgrade_legacy_v01(conn).await?;
+        LEGACY_MIGRATOR
+            .run(&mut *conn)
+            .await
+            .context("Nie udało się dokończyć wcześniejszych migracji SQL")?;
+
+        let baseline = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == BASELINE_VERSION)
+            .context("Brak migracji inicjalizującej w katalogu migrations/")?;
+
+        // Po migracji 017 baza ma już schemat z 018. Wymieniamy wyłącznie wpisy SQLx.
+        let mut tx = conn.begin().await?;
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version < $1")
+            .bind(BASELINE_VERSION)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+            VALUES ($1, $2, TRUE, $3, 0)
+            "#,
+        )
+        .bind(baseline.version)
+        .bind(baseline.description.as_ref())
+        .bind(baseline.checksum.as_ref())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit()
+            .await
+            .context("Nie udało się zapisać migracji inicjalizującej dla istniejącej bazy")?;
+    }
+
+    MIGRATOR
+        .run(&mut *conn)
+        .await
+        .context("Nie udało się wykonać migracji SQL")?;
+    Ok(())
+}
+
+/// Dostosowuje tabelę zgłoszeń i sumę kontrolną pierwszej migracji z wersji v0.1.
+async fn upgrade_legacy_v01(conn: &mut PgConnection) -> Result<()> {
     let has_legacy_v01: bool = sqlx::query_scalar(
         r#"
         SELECT EXISTS (
@@ -37,10 +99,10 @@ pub async fn migrate_connection(conn: &mut PgConnection) -> Result<()> {
     if has_legacy_v01 {
         info!("Wykryto schemat starszej wersji v0.1 — wykonuję bezstratną aktualizację in-place...");
 
-        let m1_checksum: &[u8] = MIGRATOR
-            .migrations
-            .first()
-            .context("Brak migracji 001 w katalogu migrations/")?
+        let m1_checksum = LEGACY_MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 1)
+            .context("Brak migracji 001 w archiwum migracji")?
             .checksum
             .as_ref();
 
@@ -131,11 +193,6 @@ pub async fn migrate_connection(conn: &mut PgConnection) -> Result<()> {
         info!("Schemat v0.1 zaktualizowany pomyślnie — wszystkie wcześniejsze zgłoszenia zachowane");
     }
 
-    MIGRATOR
-        .run(&mut *conn)
-        .await
-        .context("Nie udało się wykonać migracji SQL")?;
-
     Ok(())
 }
 
@@ -223,8 +280,16 @@ mod tests {
         .await
         .unwrap();
 
-        // Uruchamiamy naszą ścieżkę aktualizacji + migrację 002
+        // Aktualizacja kończy się przejściem na wspólną migrację inicjalizującą.
         migrate_connection(&mut conn).await.unwrap();
+        migrate_connection(&mut conn).await.unwrap();
+
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(versions, vec![BASELINE_VERSION]);
 
         let rows: Vec<(i64, String, Option<i32>, Option<i32>)> = sqlx::query_as(
             "SELECT id, status, execution_time_ms, memory_kb FROM submissions ORDER BY id ASC",

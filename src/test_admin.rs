@@ -18,7 +18,7 @@ use tracing::{error, info, warn};
 use crate::admin::{MAX_PROBLEM_SCORE, MAX_SINGLE_UNPACKED_BYTES};
 use crate::api::{api_error, ApiError, AppState};
 use crate::models::TestGroupDto;
-use crate::sandbox::resolve_safe_problem_path;
+use crate::sandbox::{read_verified_problem_file, resolve_safe_problem_path};
 
 /// Większych plików nie edytujemy w przeglądarce — tylko podmiana plikiem i pobranie.
 const MAX_EDITABLE_BYTES: u64 = 256 * 1024;
@@ -489,11 +489,10 @@ async fn test_paths(state: &AppState, problem_id: i32, test_id: i64) -> Result<(
 }
 
 async fn read_editable(state: &AppState, rel: &str) -> Option<String> {
-    let path = problem_file(state, rel).ok()?;
-    if fs::metadata(&path).await.ok()?.len() > MAX_EDITABLE_BYTES {
-        return None;
-    }
-    String::from_utf8(fs::read(&path).await.ok()?).ok()
+    let bytes = read_verified_problem_file(&state.problems_dir, rel, MAX_EDITABLE_BYTES as usize)
+        .await
+        .ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 async fn test_content(
@@ -524,10 +523,12 @@ async fn download_test_file(
         "out" => (out_rel, "out"),
         _ => return Err(api_error(StatusCode::NOT_FOUND, "Nieznany rodzaj pliku")),
     };
-    let bytes = fs::read(problem_file(&state, &rel)?).await.map_err(|err| {
-        error!(error = %err, "Błąd odczytu pliku testu");
-        api_error(StatusCode::NOT_FOUND, "Brak pliku testu na dysku")
-    })?;
+    let bytes = read_verified_problem_file(&state.problems_dir, &rel, MAX_SINGLE_UNPACKED_BYTES)
+        .await
+        .map_err(|err| {
+            error!(error = %err, "Błąd odczytu pliku testu");
+            api_error(StatusCode::NOT_FOUND, "Brak pliku testu na dysku")
+        })?;
     let disposition = format!("attachment; filename=\"test-{}-{}.{ext}\"", p.problem_id, p.test_id);
     Ok((
         [

@@ -4,10 +4,10 @@ use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::async_trait;
-use axum::extract::{FromRequestParts, Path, Request, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Request, State};
 use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -29,11 +30,23 @@ const SESSION_COOKIE_PLAIN: &str = "pw_session";
 /// Krótka sesja: komputery w laboratoriach są współdzielone.
 const SESSION_HOURS: i32 = 12;
 const MIN_PASSWORD_LEN: usize = 12;
+/// Maksymalna długość hasła w bajtach — chroni przed DoS kryptograficznym (wielomegabajtowe wejście do Argon2).
+const MAX_PASSWORD_BYTES: usize = 256;
+/// Maksymalna liczba równoczesnych sesji jednego użytkownika (starsze są automatycznie wygaszane).
+const MAX_SESSIONS_PER_USER: i64 = 10;
 /// Każde hashowanie argon2 zajmuje ~19 MiB RAM — ograniczamy równoległość, żeby zalew logowań nie wyczerpał pamięci.
 const MAX_CONCURRENT_HASHES: usize = 4;
 const HASH_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
-const ADMIN_MAX_FAILURES: u32 = 10;
-const ADMIN_LOCKOUT_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// Ochrona brute-force oparta o `(IP, konto)` oraz globalnie `IP`:
+/// - zapobiega zablokowaniu konta administratora/ćwiczeniowca przez złośliwego studenta z innego IP,
+/// - działa identycznie dla istniejących i nieistniejących loginów (brak enumeracji ról / kont przez HTTP 429).
+const ACCOUNT_IP_MAX_FAILURES: u32 = 10;
+const ACCOUNT_IP_LOCKOUT_WINDOW: Duration = Duration::from_secs(15 * 60);
+const IP_MAX_FAILURES: u32 = 30;
+const IP_LOCKOUT_WINDOW: Duration = Duration::from_secs(5 * 60);
+const MAX_RATE_LIMIT_ENTRIES: usize = 8192;
+
 const MAX_USERS_PER_BATCH: usize = 500;
 /// Bez znaków łatwych do pomylenia (0/O, 1/l/I) — hasła są przepisywane z kartki.
 const PASSWORD_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -131,6 +144,34 @@ fn session_cookie(state: &AppState, token: &str, max_age_secs: i64) -> String {
     )
 }
 
+/// Wyznacza adres IP klienta do limitowania zapytań.
+/// Nagłówki `X-Real-IP` / `X-Forwarded-For` są honorowane WYŁĄCZNIE wtedy, gdy bezpośrednie połączenie TCP
+/// pochodzi z zaufanego lokalnego reverse-proxy (`127.0.0.1` / `::1`) — klient zewnętrzny nie może ich podrobić.
+pub fn extract_client_ip(headers: &HeaderMap, conn_info: Option<SocketAddr>) -> IpAddr {
+    let Some(peer) = conn_info else {
+        return IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    };
+    let peer_ip = peer.ip();
+    if peer_ip.is_loopback() {
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return real_ip;
+        }
+        if let Some(fwd) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return fwd;
+        }
+    }
+    peer_ip
+}
+
 /// Ochrona CSRF: zmieniające stan żądania muszą pochodzić z tej samej domeny (origin), nie tylko z tej samej
 /// witryny — `SameSite=Strict` nie chroni przed sąsiednimi subdomenami (np. inne strony w *.pw.edu.pl).
 pub async fn reject_cross_site(req: Request, next: Next) -> Result<axum::response::Response, ApiError> {
@@ -139,11 +180,20 @@ pub async fn reject_cross_site(req: Request, next: Next) -> Result<axum::respons
     }
     let headers = req.headers();
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let allowed = match (header("sec-fetch-site"), header("origin")) {
-        (Some(site), _) => site == "same-origin" || site == "none",
-        (None, Some(origin)) => header("host").is_some_and(|host| {
+    let origin_matches_host = |origin: &str| {
+        header("host").is_some_and(|host| {
             origin == format!("https://{host}") || origin == format!("http://{host}")
-        }),
+        })
+    };
+
+    let allowed = match (header("sec-fetch-site"), header("origin")) {
+        // Jeśli przeglądarka dołączyła `Origin`, zawsze weryfikujemy go względem `Host`
+        // (nawet przy `Sec-Fetch-Site: none`, np. rozszerzenia przeglądarki).
+        (Some(site), Some(origin)) => {
+            (site == "same-origin" || site == "none") && origin_matches_host(origin)
+        }
+        (Some(site), None) => site == "same-origin" || site == "none",
+        (None, Some(origin)) => origin_matches_host(origin),
         // Brak obu nagłówków: klient spoza przeglądarki (curl) — nie przenosi ciasteczek ofiary.
         (None, None) => true,
     };
@@ -154,6 +204,50 @@ pub async fn reject_cross_site(req: Request, next: Next) -> Result<axum::respons
         ));
     }
     Ok(next.run(req).await)
+}
+
+/// Dodaje nagłówki bezpieczeństwa HTTP chroniące przed XSS, Clickjackingiem i MIME-sniffingiem.
+pub async fn security_headers(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert(
+        "referrer-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        "permissions-policy",
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static(
+            "default-src 'self'; \
+             script-src 'self'; \
+             style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
+             font-src 'self' data: https://fonts.gstatic.com; \
+             img-src 'self' data: https:; \
+             connect-src 'self'; \
+             frame-ancestors 'none'; \
+             base-uri 'self'; \
+             form-action 'self'",
+        ),
+    );
+    if state.cookie_secure {
+        headers.insert(
+            "strict-transport-security",
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
+    res
 }
 
 /// Uruchamia argon2 w puli blokującej, maks. `MAX_CONCURRENT_HASHES` naraz; przy przeciążeniu 503.
@@ -175,24 +269,81 @@ async fn run_argon2<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -
     })
 }
 
-/// Limit nieudanych logowań na konta adminów (hasła ustawiane ręcznie; hasła studentów są losowe,
-/// a blokowanie ich kont pozwalałoby jednemu studentowi zablokować innych).
-/// shortcut: pamięć procesu, zeruje się przy restarcie — wystarcza przy jednym serwerze.
-fn admin_failures() -> &'static Mutex<HashMap<i32, (u32, Instant)>> {
-    static FAILURES: OnceLock<Mutex<HashMap<i32, (u32, Instant)>>> = OnceLock::new();
-    FAILURES.get_or_init(Default::default)
+#[derive(Default)]
+struct LoginRateLimiter {
+    account_ip: HashMap<(IpAddr, String), (u32, Instant)>,
+    per_ip: HashMap<IpAddr, (u32, Instant)>,
 }
 
-fn admin_locked(user_id: i32) -> bool {
-    let mut map = admin_failures().lock().unwrap_or_else(|e| e.into_inner());
-    map.retain(|_, (_, since)| since.elapsed() < ADMIN_LOCKOUT_WINDOW);
-    map.get(&user_id).is_some_and(|(count, _)| *count >= ADMIN_MAX_FAILURES)
+fn login_limiter() -> &'static Mutex<LoginRateLimiter> {
+    static LIMITER: OnceLock<Mutex<LoginRateLimiter>> = OnceLock::new();
+    LIMITER.get_or_init(Default::default)
 }
 
-fn record_admin_failure(user_id: i32) {
-    let mut map = admin_failures().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = map.entry(user_id).or_insert((0, Instant::now()));
-    entry.0 += 1;
+fn bounded_insert<K: Eq + std::hash::Hash + Clone>(
+    map: &mut HashMap<K, (u32, Instant)>,
+    window: Duration,
+    key: K,
+) {
+    if !map.contains_key(&key) && map.len() >= MAX_RATE_LIMIT_ENTRIES {
+        map.retain(|_, (_, since)| since.elapsed() < window);
+        if map.len() >= MAX_RATE_LIMIT_ENTRIES {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (_, since))| *since)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+    }
+    let entry = map.entry(key).or_insert((0, Instant::now()));
+    if entry.1.elapsed() >= window {
+        *entry = (1, Instant::now());
+    } else {
+        entry.0 = entry.0.saturating_add(1);
+    }
+}
+
+fn is_login_rate_limited(ip: IpAddr, username_key: &str) -> bool {
+    let mut guard = login_limiter().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .account_ip
+        .retain(|_, (_, since)| since.elapsed() < ACCOUNT_IP_LOCKOUT_WINDOW);
+    guard
+        .per_ip
+        .retain(|_, (_, since)| since.elapsed() < IP_LOCKOUT_WINDOW);
+
+    let ip_blocked = guard
+        .per_ip
+        .get(&ip)
+        .is_some_and(|(count, _)| *count >= IP_MAX_FAILURES);
+    let pair_blocked = guard
+        .account_ip
+        .get(&(ip, username_key.to_string()))
+        .is_some_and(|(count, _)| *count >= ACCOUNT_IP_MAX_FAILURES);
+
+    ip_blocked || pair_blocked
+}
+
+fn record_login_failure(ip: IpAddr, username_key: &str) {
+    let mut guard = login_limiter().lock().unwrap_or_else(|e| e.into_inner());
+    bounded_insert(
+        &mut guard.account_ip,
+        ACCOUNT_IP_LOCKOUT_WINDOW,
+        (ip, username_key.to_string()),
+    );
+    bounded_insert(&mut guard.per_ip, IP_LOCKOUT_WINDOW, ip);
+}
+
+fn clear_login_failures_for_pair(ip: IpAddr, username_key: &str) {
+    let mut guard = login_limiter().lock().unwrap_or_else(|e| e.into_inner());
+    guard.account_ip.remove(&(ip, username_key.to_string()));
+}
+
+fn clear_login_failures_for_username(username: &str) {
+    let mut guard = login_limiter().lock().unwrap_or_else(|e| e.into_inner());
+    guard.account_ip.retain(|(_, u), _| u != username);
 }
 
 /// Loginy: małe litery, cyfry, `.`, `_`, `-` (np. numer indeksu lub login z USOS).
@@ -275,9 +426,33 @@ struct UserWithHash {
 
 async fn login(
     State(state): State<AppState>,
+    conn_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Response, ApiError> {
-    let row = match normalize_username(&req.username) {
+    let client_ip = extract_client_ip(&headers, conn_info.map(|c| c.0));
+    let normalized = normalize_username(&req.username);
+    let rate_key = normalized.as_deref().unwrap_or("_invalid_");
+
+    // Jednolita kontrola limitu prób dla wszystkich kont — brak możliwości enumeracji kont adminów
+    // oraz brak możliwości globalnego zablokowania prowadzącego z innego komputera.
+    if is_login_rate_limited(client_ip, rate_key) {
+        warn!(ip = %client_ip, "Zablokowano próbę logowania po przekroczeniu limitu błędnych prób");
+        return Err(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Zbyt wiele nieudanych prób logowania — spróbuj ponownie za kilka minut",
+        ));
+    }
+
+    let invalid = || api_error(StatusCode::UNAUTHORIZED, "Nieprawidłowy login lub hasło");
+
+    // Ochrona przed DoS Argon2 wielomegabajtowym hasłem (sprawdzana przed zapytaniem do bazy — stały czas).
+    if req.password.len() > MAX_PASSWORD_BYTES || req.password.contains('\0') {
+        record_login_failure(client_ip, rate_key);
+        return Err(invalid());
+    }
+
+    let row = match &normalized {
         Some(name) => sqlx::query_as::<_, UserWithHash>(
             "SELECT id, username, is_admin, is_instructor, password_hash FROM users WHERE username = $1",
         )
@@ -288,16 +463,6 @@ async fn login(
         None => None,
     };
 
-    let invalid = || api_error(StatusCode::UNAUTHORIZED, "Nieprawidłowy login lub hasło");
-    let locked_admin = row.as_ref().filter(|r| (r.is_admin || r.is_instructor) && admin_locked(r.id));
-    if let Some(r) = locked_admin {
-        warn!(user_id = r.id, "Zablokowano próbę logowania na konto admina po zbyt wielu błędach");
-        return Err(api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Zbyt wiele nieudanych prób — spróbuj ponownie za 15 minut",
-        ));
-    }
-
     let hash = row.as_ref().map(|r| r.password_hash.clone());
     let password = req.password;
     let ok = run_argon2(move || match &hash {
@@ -307,20 +472,49 @@ async fn login(
     .await?;
 
     let Some(user) = row else {
+        record_login_failure(client_ip, rate_key);
         return Err(invalid());
     };
     if !ok {
-        if user.is_admin || user.is_instructor {
-            record_admin_failure(user.id);
-        }
+        record_login_failure(client_ip, &user.username);
         return Err(invalid());
     }
 
+    clear_login_failures_for_pair(client_ip, &user.username);
+
     let token = new_session_token();
-    sqlx::query("DELETE FROM sessions WHERE expires_at < NOW()")
-        .execute(&state.db)
-        .await
-        .map_err(|err| db_error(err, "Błąd czyszczenia sesji"))?;
+    // Ograniczone czyszczenie wygasłych sesji po indeksie `idx_sessions_expires_at` + limit sesji per użytkownik.
+    sqlx::query(
+        r#"
+        DELETE FROM sessions
+        WHERE token_hash IN (
+            SELECT token_hash FROM sessions WHERE expires_at < NOW() LIMIT 256
+        )
+        "#,
+    )
+    .execute(&state.db)
+    .await
+    .map_err(|err| db_error(err, "Błąd czyszczenia sesji"))?;
+
+    sqlx::query(
+        r#"
+        DELETE FROM sessions
+        WHERE user_id = $1
+          AND token_hash NOT IN (
+              SELECT token_hash
+              FROM sessions
+              WHERE user_id = $1 AND expires_at > NOW()
+              ORDER BY expires_at DESC
+              LIMIT $2
+          )
+        "#,
+    )
+    .bind(user.id)
+    .bind(MAX_SESSIONS_PER_USER - 1)
+    .execute(&state.db)
+    .await
+    .map_err(|err| db_error(err, "Błąd rotacji sesji użytkownika"))?;
+
     sqlx::query(
         "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, NOW() + make_interval(hours => $3))",
     )
@@ -509,10 +703,7 @@ async fn reset_password(
     tx.commit()
         .await
         .map_err(|err| db_error(err, "Błąd bazy danych"))?;
-    admin_failures()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&user_id);
+    clear_login_failures_for_username(&username);
     info!(user_id, "Zresetowano hasło użytkownika");
     Ok(Json(UserCredentials { id: user_id, username, password }))
 }
@@ -576,6 +767,9 @@ pub async fn create_admin_cli(pool: &sqlx::PgPool, raw_username: &str) -> anyhow
     if password.chars().count() < MIN_PASSWORD_LEN {
         anyhow::bail!("Hasło musi mieć co najmniej {MIN_PASSWORD_LEN} znaków");
     }
+    if password.len() > MAX_PASSWORD_BYTES || password.contains('\0') {
+        anyhow::bail!("Hasło może mieć maksymalnie {MAX_PASSWORD_BYTES} bajtów i nie może zawierać znaku NUL");
+    }
     let hash = hash_password(password)?;
     let id: i32 = sqlx::query_scalar(
         r#"
@@ -619,7 +813,6 @@ fn read_line_without_echo() -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
 
     #[test]
     fn hashes_and_verifies_passwords() {
@@ -652,15 +845,41 @@ mod tests {
     }
 
     #[test]
-    fn locks_admin_after_repeated_failures() {
-        let id = -42;
-        for _ in 0..ADMIN_MAX_FAILURES - 1 {
-            record_admin_failure(id);
+    fn rate_limits_per_ip_without_blocking_other_ips() {
+        let attacker_ip: IpAddr = "198.51.100.10".parse().unwrap();
+        let legit_ip: IpAddr = "198.51.100.99".parse().unwrap();
+
+        for _ in 0..ACCOUNT_IP_MAX_FAILURES - 1 {
+            record_login_failure(attacker_ip, "admin_test");
         }
-        assert!(!admin_locked(id));
-        record_admin_failure(id);
-        assert!(admin_locked(id));
-        assert!(!admin_locked(-43));
+        assert!(!is_login_rate_limited(attacker_ip, "admin_test"));
+        record_login_failure(attacker_ip, "admin_test");
+        assert!(is_login_rate_limited(attacker_ip, "admin_test"));
+        // Prawdziwy administrator z innego IP nadal może się zalogować!
+        assert!(!is_login_rate_limited(legit_ip, "admin_test"));
+
+        clear_login_failures_for_pair(attacker_ip, "admin_test");
+        assert!(!is_login_rate_limited(attacker_ip, "admin_test"));
+    }
+
+    #[test]
+    fn trusts_forwarded_headers_only_from_loopback() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+
+        // Połączenie z sieci zewnętrznej: ignoruje podrobiony X-Forwarded-For
+        let ext_peer: SocketAddr = "192.0.2.55:44444".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&headers, Some(ext_peer)),
+            "192.0.2.55".parse::<IpAddr>().unwrap()
+        );
+
+        // Połączenie z lokalnego reverse-proxy (127.0.0.1): odczytuje rzeczywiste IP klienta
+        let lo_peer: SocketAddr = "127.0.0.1:55555".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&headers, Some(lo_peer)),
+            "203.0.113.7".parse::<IpAddr>().unwrap()
+        );
     }
 
     #[test]

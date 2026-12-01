@@ -1339,7 +1339,8 @@ async fn attach_existing_problem_to_group(
             0::int8 AS user_submission_count,
             FALSE AS user_solved,
             NULL::text AS user_last_status,
-            NULL::int4 AS user_best_score
+            NULL::int4 AS user_best_score,
+            NULL::int8 AS user_best_submission_id
         FROM group_problems gp
         JOIN problems p ON p.id = gp.problem_id
         LEFT JOIN test_cases tc ON tc.problem_id = p.id
@@ -1919,6 +1920,7 @@ async fn upload_problem_to_group(
             user_solved: false,
             user_last_status: None,
             user_best_score: None,
+            user_best_submission_id: None,
         }),
     ))
 }
@@ -1974,12 +1976,13 @@ async fn rejudge_problem(
         api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
     })?;
 
-    let ready_ids: Vec<_> = reset_rows.iter()
+    let mut ready_ids: Vec<_> = reset_rows
+        .iter()
         .filter(|row| !row.rejudge_requested)
         .map(|row| row.id)
         .collect();
-    let mut sorted_ids: Vec<_> = reset_rows.into_iter().map(|row| row.id).collect();
-    sorted_ids.sort_unstable();
+    ready_ids.sort_unstable();
+    let total_rejudged = reset_rows.len();
 
     if !ready_ids.is_empty() {
         sqlx::query!(
@@ -2002,7 +2005,9 @@ async fn rejudge_problem(
         api_error(StatusCode::INTERNAL_SERVER_ERROR, "Błąd bazy danych")
     })?;
 
-    if let Err(err) = state.queue.enqueue_many(&sorted_ids).await {
+    // Zgłoszenia będące w trakcie oceny (`RUNNING`) zostaną automatycznie dopisane do Redisa
+    // przez workera w momencie zadziałania wyzwalacza `finish_before_rejudge`.
+    if let Err(err) = state.queue.enqueue_many(&ready_ids).await {
         warn!(
             problem_id,
             error = %err,
@@ -2012,13 +2017,13 @@ async fn rejudge_problem(
 
     info!(
         problem_id,
-        rejudged_count = sorted_ids.len(),
+        rejudged_count = total_rejudged,
         "Zakolejkowano ponowne sprawdzenie zgłoszeń zadania (Rejudge)"
     );
 
     Ok(Json(RejudgeResponse {
         problem_id,
-        rejudged_count: sorted_ids.len(),
+        rejudged_count: total_rejudged,
     }))
 }
 
@@ -2084,12 +2089,12 @@ fn unpack_problem_zip(raw_zip: &[u8]) -> Result<UnpackedProblemPackage> {
 
         if buf.len() > MAX_SINGLE_UNPACKED_BYTES {
             bail!(
-                "Plik '{file_name}' wewnątrz .zip przekracza limit pojedynczego pliku (32 MiB)"
+                "Plik '{file_name}' wewnątrz .zip przekracza limit pojedynczego pliku (64 MiB)"
             );
         }
         total_unpacked = total_unpacked.saturating_add(buf.len());
         if total_unpacked > MAX_TOTAL_UNPACKED_BYTES {
-            bail!("Łączny rozmiar rozpakowanych plików przekracza limit 128 MiB");
+            bail!("Łączny rozmiar rozpakowanych plików przekracza limit 256 MiB");
         }
 
         if file_name == "checker.cpp" {
@@ -2434,6 +2439,8 @@ mod tests {
             problems_dir: temp_problems.clone(),
             frontend_dist_dir: temp_problems.clone(),
             cookie_secure: false,
+            worker_metrics: crate::worker::WorkerMetrics::new(1, 2),
+            max_active_submissions_per_user: 4,
         };
 
         let admin_id: i32 = sqlx::query_scalar(
@@ -2703,6 +2710,120 @@ mod tests {
             );
             assert_eq!(status("/api/admin/problems/1/tests".into()).await, StatusCode::FORBIDDEN);
             assert_eq!(status("/api/admin/problems/2/tests".into()).await, StatusCode::OK);
+
+            // Regresja bezpieczeństwa 1: prywatne zadanie ćwiczeniowca odpięte od grupy NIE wycieka do niezalogowanych ani studentów.
+            let secret_pid: i32 = sqlx::query_scalar(
+                "INSERT INTO problems (slug, title, statement, owner_id, is_shared) VALUES ('tajny-egzamin', 'Tajny Egzamin', 'Treść tajna', $1, FALSE) RETURNING id",
+            )
+            .bind(instructor_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let anon_resp = crate::api::build_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/problems/{secret_pid}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(anon_resp.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                anon_resp
+                    .headers()
+                    .get("x-frame-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("DENY")
+            );
+            assert!(anon_resp.headers().contains_key("content-security-policy"));
+
+            // Regresja bezpieczeństwa 2: student w grupie z restrykcją języka (`c17`) nie może jej obejść pomijając `group_id`.
+            let student_id: i32 = sqlx::query_scalar(
+                "INSERT INTO users (username, password_hash) VALUES ('st1', 'x') RETURNING id",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, NOW() + INTERVAL '1 hour')",
+            )
+            .bind(Sha256::digest(b"st-token").to_vec())
+            .bind(student_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let restricted_pid: i32 = sqlx::query_scalar(
+                "INSERT INTO problems (slug, title, statement, owner_id, is_shared) VALUES ('tylko-c', 'Tylko C', 'Opis', $1, FALSE) RETURNING id",
+            )
+            .bind(admin_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let (_, Json(c_only_group)) = create_group(
+                State(state.clone()),
+                admin.clone(),
+                Json(CreateGroupRequest {
+                    slug: "c-only-lab".into(),
+                    name: "Lab C".into(),
+                    description: String::new(),
+                    is_public: true,
+                    allowed_languages: Some(vec!["c17".into()]),
+                }),
+            )
+            .await
+            .unwrap();
+            let _ = attach_existing_problem_to_group(
+                State(state.clone()),
+                admin.clone(),
+                Path(c_only_group.id),
+                Json(AttachProblemRequest {
+                    problem_id: restricted_pid,
+                    category_id: None,
+                    due_date: None,
+                    display_order: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+            let bypass_resp = crate::api::build_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/submit")
+                        .header("cookie", "pw_session=st-token")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            serde_json::json!({
+                                "problem_id": restricted_pid,
+                                "source_code": "print(42)",
+                                "language": "python3"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bypass_resp.status(), StatusCode::BAD_REQUEST);
+
+            // Regresja bezpieczeństwa 3: CSRF odrzuca obcy Origin nawet gdy Sec-Fetch-Site=none
+            let csrf_resp = crate::api::build_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/auth/logout")
+                        .header("host", "sio3.mini.pw.edu.pl")
+                        .header("origin", "https://evil.pw.edu.pl")
+                        .header("sec-fetch-site", "none")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
         }
 
         // Sprzątanie

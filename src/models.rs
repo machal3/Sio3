@@ -137,6 +137,7 @@ pub struct ProblemLimits {
 /// Definicja pojedynczego przypadku testowego z tabeli `test_cases`.
 #[derive(Debug, Clone)]
 pub struct TestCaseSpec {
+    pub is_sample: bool,
     pub id: i64,
     pub ordinal: i32,
     pub name: String,
@@ -378,6 +379,7 @@ pub struct GroupProblemDto {
     pub user_solved: bool,
     pub user_last_status: Option<String>,
     pub user_best_score: Option<i32>,
+    pub user_best_submission_id: Option<i64>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
